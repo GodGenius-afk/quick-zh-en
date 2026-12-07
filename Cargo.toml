@@ -1,0 +1,30 @@
+[package]
+name = "quick-zh-en"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+global-hotkey = "0.11"
+tray-icon = "0.28"
+arboard = "3"
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
