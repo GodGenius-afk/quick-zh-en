@@ -400,6 +400,59 @@
       text-overflow: ellipsis;
     }
 
+    .result-pills {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .result-row.sentence {
+      align-items: flex-start;
+      padding: 10px 12px;
+    }
+
+    .result-row.sentence .idx-badge,
+    .result-row.sentence .copy-btn {
+      margin-top: 2px;
+    }
+
+    .result-row.sentence .result-main {
+      gap: 6px;
+    }
+
+    .result-row.sentence .result-top {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 5px;
+    }
+
+    .result-row.sentence .english-word {
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      line-height: 1.5;
+      width: 100%;
+    }
+
+    .result-row.sentence .result-sub {
+      flex-wrap: wrap;
+      align-items: flex-start;
+      line-height: 1.45;
+    }
+
+    .result-row.sentence .zh-text,
+    .result-row.sentence .note-text {
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+    }
+
     .copy-btn {
       flex-shrink: 0;
       display: inline-flex;
@@ -1238,6 +1291,21 @@
           : "英文語料頻率";
       }
 
+      function isSentenceRow(primaryText, subText, totalCount) {
+        var primary = (primaryText || "").trim();
+        var sub = (subText || "").trim();
+        var primaryWords = primary ? primary.split(/\s+/).filter(Boolean).length : 0;
+        var subWords = sub ? sub.split(/\s+/).filter(Boolean).length : 0;
+        var primaryCjk = (primary.match(/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/g) || []).length;
+        var subCjk = (sub.match(/[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/g) || []).length;
+
+        if (primary.length >= 28 || primaryWords >= 4 || primaryCjk >= 12) return true;
+        if (sub.length >= 30 || subWords >= 4 || subCjk >= 10) return true;
+        if (/[，。？！；,.?!]/.test(primary) || /[，。？！；,.?!]/.test(sub)) return true;
+        if (totalCount === 1 && (primary.length >= 22 || sub.length >= 10)) return true;
+        return false;
+      }
+
       function renderResults() {
         mergeResults();
         var trimmed = qEl.value.trim();
@@ -1282,7 +1350,8 @@
             var isOnline = item.source === "online";
             var posLabel = item.pos ? item.pos : (isOnline ? "線上翻譯" : "詞典");
             var badgeText = i < 9 ? String(i + 1) : "•";
-            var rowCls = "result-row" + (i === activeIndex ? " active" : "");
+            var isSentence = isSentenceRow(primaryText, subText, mergedResults.length);
+            var rowCls = "result-row" + (isSentence ? " sentence" : "") + (i === activeIndex ? " active" : "");
             var pillCls = "pos-pill" + (isOnline ? " online" : "");
             var freqHtml = "";
             if (item.freq_label) {
@@ -1293,6 +1362,8 @@
                   escapeHtml(item.freq_label) +
                 '</span>';
             }
+            var pillsHtml = '<span class="' + pillCls + '">' + escapeHtml(posLabel) + '</span>' + freqHtml;
+            var topPillsHtml = isSentence ? '<div class="result-pills">' + pillsHtml + '</div>' : pillsHtml;
             var noteHtml = item.note
               ? '<span class="note-text">· ' + escapeHtml(item.note) + '</span>'
               : "";
@@ -1303,8 +1374,7 @@
                 '<div class="result-main">' +
                   '<div class="result-top">' +
                     '<span class="english-word">' + escapeHtml(primaryText) + '</span>' +
-                    '<span class="' + pillCls + '">' + escapeHtml(posLabel) + '</span>' +
-                    freqHtml +
+                    topPillsHtml +
                   '</div>' +
                   '<div class="result-sub">' +
                     '<span class="zh-text">' + escapeHtml(subText) + '</span>' +
