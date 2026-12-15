@@ -128,22 +128,11 @@ fn main() {
                 event: win_event,
                 ..
             } if popup.window_id() == Some(window_id) => match win_event {
-                WindowEvent::Focused(false) => {
-                    if !popup.recently_shown(180) && !popup.is_dragging_or_recently_dragged(300) {
-                        popup.hide(false);
-                    }
-                }
-                WindowEvent::Moved(_) => {
-                    popup.on_window_moved();
-                }
                 WindowEvent::CloseRequested => {
                     popup.hide(false);
                 }
                 _ => {}
             },
-            Event::MainEventsCleared => {
-                popup.poll_drag_end();
-            }
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::TogglePopup => {
                     if popup.is_visible() {
@@ -162,6 +151,9 @@ fn main() {
                     }
                 }
                 UserEvent::DictLoaded => {}
+                UserEvent::WindowDeactivated => {
+                    popup.handle_deactivated();
+                }
                 UserEvent::OnlineResult { id, results, error } => {
                     let payload = serde_json::json!({
                         "id": id,

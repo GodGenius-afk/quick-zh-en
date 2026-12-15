@@ -2,7 +2,7 @@
   #define TargetArch "universal"
 #endif
 #ifndef AppVersion
-  #define AppVersion "26_1215_2"
+  #define AppVersion "26_1215_3"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\release\" + AppVersion

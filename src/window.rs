@@ -1,6 +1,9 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tao::dpi::{LogicalSize, PhysicalPosition};
@@ -17,7 +20,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, PostMessageW, HTCAPTION, WM_NCLBUTTONDOWN,
+    GetAncestor, GetCursorPos, GetForegroundWindow, PostMessageW, GA_ROOT, HTCAPTION, WA_INACTIVE,
+    WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
 };
 use wry::{MemoryUsageLevel, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
@@ -33,6 +37,17 @@ const POPUP_MAX_HEIGHT_LOGICAL: f64 = 440.0;
 const WV2_BROWSER_ARGS: &str = "--disk-cache-size=1048576 --media-cache-size=1 --disable-gpu-shader-disk-cache --disable-background-networking";
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 
+const POPUP_SUBCLASS_ID: usize = 0x515A_4845;
+
+type SubclassProc = unsafe extern "system" fn(
+    hwnd: HWND,
+    u_msg: u32,
+    w_param: usize,
+    l_param: isize,
+    u_id_subclass: usize,
+    dw_ref_data: usize,
+) -> isize;
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateMutexW(
@@ -40,6 +55,22 @@ extern "system" {
         b_initial_owner: i32,
         lp_name: *const u16,
     ) -> HANDLE;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn SetWindowSubclass(
+        hwnd: HWND,
+        pfn_subclass: SubclassProc,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> i32;
+    fn RemoveWindowSubclass(
+        hwnd: HWND,
+        pfn_subclass: SubclassProc,
+        u_id_subclass: usize,
+    ) -> i32;
+    fn DefSubclassProc(hwnd: HWND, u_msg: u32, w_param: usize, l_param: isize) -> isize;
 }
 
 /// Incoming IPC messages sent from `ui/index.html` via `window.ipc.postMessage(...)`.
@@ -69,6 +100,7 @@ pub enum UserEvent {
     },
     IdleTick,
     DictLoaded,
+    WindowDeactivated,
 }
 
 /// Acquires the process-wide single-instance mutex.
@@ -91,16 +123,71 @@ pub fn acquire_single_instance_mutex() -> Option<isize> {
     }
 }
 
+struct SubclassContext {
+    proxy: EventLoopProxy<UserEvent>,
+    in_size_move: Arc<AtomicBool>,
+}
+
+struct WindowSubclassGuard {
+    hwnd: HWND,
+    installed: bool,
+}
+
+impl Drop for WindowSubclassGuard {
+    fn drop(&mut self) {
+        if self.installed && !self.hwnd.is_null() {
+            unsafe {
+                let _ = RemoveWindowSubclass(self.hwnd, popup_subclass_proc, POPUP_SUBCLASS_ID);
+            }
+            self.installed = false;
+        }
+    }
+}
+
+unsafe extern "system" fn popup_subclass_proc(
+    hwnd: HWND,
+    u_msg: u32,
+    w_param: usize,
+    l_param: isize,
+    u_id_subclass: usize,
+    dw_ref_data: usize,
+) -> isize {
+    if dw_ref_data != 0 {
+        let ctx = &*(dw_ref_data as *const SubclassContext);
+        match u_msg {
+            WM_ENTERSIZEMOVE => {
+                ctx.in_size_move.store(true, Ordering::Release);
+            }
+            WM_EXITSIZEMOVE => {
+                ctx.in_size_move.store(false, Ordering::Release);
+            }
+            WM_ACTIVATE => {
+                let state = (w_param & 0xFFFF) as u32;
+                if state == WA_INACTIVE && !ctx.in_size_move.load(Ordering::Acquire) {
+                    let _ = ctx.proxy.send_event(UserEvent::WindowDeactivated);
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, popup_subclass_proc, u_id_subclass);
+            }
+            _ => {}
+        }
+    }
+    DefSubclassProc(hwnd, u_msg, w_param, l_param)
+}
+
 struct ActivePopup {
-    // Declare `webview` before `window` and `_web_context` so it drops cleanly first.
+    // Declare `webview` first, then `_subclass` before `window`, and `_subclass_ctx` last
+    // so the subclass is removed before the HWND or context are dropped.
     webview: WebView,
+    _subclass: WindowSubclassGuard,
     window: Window,
     _web_context: WebContext,
+    _subclass_ctx: Pin<Box<SubclassContext>>,
+    in_size_move: Arc<AtomicBool>,
     visible: bool,
-    dragging: bool,
     last_shown_at: Option<Instant>,
     last_hidden_at: Option<Instant>,
-    last_drag_at: Option<Instant>,
 }
 
 /// Lazy-allocated Spotlight-style popup window hosting WebView2 (`None` until first open).
@@ -172,7 +259,7 @@ impl PopupWindow {
             active.window.set_visible(true);
             let _ = active.webview.set_visible(true);
             active.visible = true;
-            active.dragging = false;
+            active.in_size_move.store(false, Ordering::Release);
             active.last_shown_at = Some(Instant::now());
             active.last_hidden_at = None;
             focus_popup(&active.window, &active.webview);
@@ -191,7 +278,7 @@ impl PopupWindow {
             active.window.set_visible(false);
             let _ = active.webview.set_memory_usage_level(MemoryUsageLevel::Low);
             active.visible = false;
-            active.dragging = false;
+            active.in_size_move.store(false, Ordering::Release);
             active.last_hidden_at = Some(Instant::now());
         }
         if restore_focus && self.prev_hwnd != 0 {
@@ -245,9 +332,8 @@ impl PopupWindow {
     }
 
     /// Initiates native Windows window dragging via `ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)`.
-    /// Protected against accidental focus-loss hiding during and immediately after the drag loop.
     pub fn start_drag(&mut self) {
-        let Some(active) = &mut self.active else {
+        let Some(active) = &self.active else {
             return;
         };
         if !active.visible {
@@ -260,9 +346,6 @@ impl PopupWindow {
             return;
         }
 
-        active.dragging = true;
-        active.last_drag_at = Some(Instant::now());
-
         let hwnd = active.window.hwnd() as HWND;
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
@@ -274,41 +357,24 @@ impl PopupWindow {
         }
     }
 
-    /// Refreshes the active drag timestamp while the user moves the popup window.
-    pub fn on_window_moved(&mut self) {
-        if let Some(active) = &mut self.active {
-            if active.dragging {
-                active.last_drag_at = Some(Instant::now());
-            }
-        }
-    }
-
-    /// Detects completion of the native OS drag loop once the left mouse button is released,
-    /// clears the dragging flag with a post-drag grace timestamp, and restores WebView2 focus.
-    pub fn poll_drag_end(&mut self) {
-        let Some(active) = &mut self.active else {
-            return;
+    /// Hides the popup when the top-level window is deactivated to another application,
+    /// ignoring in-flight OS drag moves, initial focus handoff grace, and child WebView2 focus.
+    pub fn handle_deactivated(&mut self) {
+        let (visible, in_size_move, own_hwnd) = match &self.active {
+            Some(active) => (
+                active.visible,
+                active.in_size_move.load(Ordering::Acquire),
+                active.window.hwnd() as HWND,
+            ),
+            None => return,
         };
-        if !active.dragging {
-            return;
-        }
-        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
-        if !lbutton_down {
-            active.dragging = false;
-            active.last_drag_at = Some(Instant::now());
-            if active.visible {
-                focus_popup(&active.window, &active.webview);
-            }
-        }
-    }
+        let recently_shown = self.recently_shown(150);
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_is_own = is_foreground_owned_by(fg, own_hwnd);
 
-    /// Returns `true` while dragging or within `grace_ms` after drag ends (prevents blur auto-hide).
-    pub fn is_dragging_or_recently_dragged(&self, grace_ms: u64) -> bool {
-        self.active.as_ref().is_some_and(|a| {
-            a.dragging
-                || a.last_drag_at
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(grace_ms))
-        })
+        if should_hide_on_deactivate(visible, in_size_move, recently_shown, fg_is_own) {
+            self.hide(false);
+        }
     }
 
     /// Returns the last captured foreground `HWND` from before the popup was shown.
@@ -371,6 +437,7 @@ fn create_active_popup(
          }});"
     );
 
+    let webview_proxy = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_transparent(true)
         .with_focused(true)
@@ -381,22 +448,55 @@ fn create_active_popup(
         .with_html(INDEX_HTML)
         .with_ipc_handler(move |req| {
             if let Ok(parsed) = serde_json::from_str::<IpcRequest>(req.body()) {
-                let _ = proxy.send_event(UserEvent::Ipc(parsed));
+                let _ = webview_proxy.send_event(UserEvent::Ipc(parsed));
             }
         })
         .build(&window)
         .map_err(|e| format!("Failed to create WebView2 instance: {e}"))?;
 
+    let in_size_move = Arc::new(AtomicBool::new(false));
+    let subclass_ctx = Box::pin(SubclassContext {
+        proxy,
+        in_size_move: Arc::clone(&in_size_move),
+    });
+    let hwnd = window.hwnd() as HWND;
+    let ctx_ptr = Pin::as_ref(&subclass_ctx).get_ref() as *const SubclassContext as usize;
+    let installed = unsafe {
+        SetWindowSubclass(hwnd, popup_subclass_proc, POPUP_SUBCLASS_ID, ctx_ptr) != 0
+    };
+
     Ok(ActivePopup {
         webview,
+        _subclass: WindowSubclassGuard { hwnd, installed },
         window,
         _web_context: web_context,
+        _subclass_ctx: subclass_ctx,
+        in_size_move,
         visible: false,
-        dragging: false,
         last_shown_at: None,
         last_hidden_at: None,
-        last_drag_at: None,
     })
+}
+
+#[inline]
+fn is_foreground_owned_by(fg: HWND, own_hwnd: HWND) -> bool {
+    if fg.is_null() {
+        return false;
+    }
+    if fg == own_hwnd {
+        return true;
+    }
+    unsafe { GetAncestor(fg, GA_ROOT) == own_hwnd }
+}
+
+#[inline]
+fn should_hide_on_deactivate(
+    visible: bool,
+    in_size_move: bool,
+    recently_shown: bool,
+    fg_is_own: bool,
+) -> bool {
+    visible && !in_size_move && !recently_shown && !fg_is_own
 }
 
 fn position_on_cursor_monitor(window: &Window) {
@@ -457,5 +557,34 @@ mod tests {
         let open_settings: IpcRequest =
             serde_json::from_str(r#"{"type":"open_settings"}"#).unwrap();
         assert_eq!(open_settings, IpcRequest::OpenSettings);
+
+        let select_paste: IpcRequest =
+            serde_json::from_str(r#"{"type":"select","text":"銀行","paste":true}"#).unwrap();
+        assert_eq!(
+            select_paste,
+            IpcRequest::Select {
+                text: "銀行".to_string(),
+                paste: true
+            }
+        );
+    }
+
+    #[test]
+    fn deactivate_hide_logic_handles_post_drag_and_own_focus_cleanly() {
+        // After drag finishes (in_size_move = false) and user clicks another app (fg_is_own = false),
+        // the popup must hide immediately.
+        assert!(should_hide_on_deactivate(true, false, false, false));
+
+        // While actively inside Windows size/move modal drag loop, never hide.
+        assert!(!should_hide_on_deactivate(true, true, false, false));
+
+        // Clicking back inside our own popup/WebView2 input keeps foreground owned by popup -> never hide.
+        assert!(!should_hide_on_deactivate(true, false, false, true));
+
+        // Initial show focus-handoff grace period protects against transient deactivate.
+        assert!(!should_hide_on_deactivate(true, false, true, false));
+
+        // Already hidden popup does nothing.
+        assert!(!should_hide_on_deactivate(false, false, false, false));
     }
 }

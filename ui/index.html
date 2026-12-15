@@ -1688,7 +1688,8 @@
           renderResults();
         }
         if (data.ok) {
-          showCfgFeedback("設定已儲存", "ok");
+          clearCfgFeedback();
+          setView("search", false);
         } else {
           showCfgFeedback(data.error || "儲存設定失敗", "err");
         }
