@@ -1,2 +1,7 @@
 /target
-
+/dist
+/dist-arm64
+/release
+*.log
+.DS_Store
+Thumbs.db

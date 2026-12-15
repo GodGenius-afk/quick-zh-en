@@ -2,6 +2,12 @@
 name = "quick-zh-en"
 version = "0.1.0"
 edition = "2021"
+description = "Lightweight Windows Spotlight-style bidirectional Traditional Chinese / English translator with offline multi-dictionary ranking and near-zero idle memory."
+license = "MIT"
+repository = "https://github.com/GodGenius-afk/quick-zh-en"
+readme = "README.md"
+keywords = ["windows", "translator", "chinese", "english", "spotlight"]
+categories = ["gui", "internationalization"]
 
 [dependencies]
 tao = "0.38"
