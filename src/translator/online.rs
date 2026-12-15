@@ -29,7 +29,7 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const CONNECT_TIMEOUT_MS: i32 = 2000;
 const SEND_RECV_TIMEOUT_MS: i32 = 4000;
-const OPENAI_SEND_RECV_TIMEOUT_MS: i32 = 10000;
+const OPENAI_SEND_RECV_TIMEOUT_MS: i32 = 15000;
 const CN_SCORE_TIMEOUT_MS: i32 = 2500;
 
 struct WinHttpHandle(*mut c_void);
@@ -695,10 +695,27 @@ fn translate_gemini(
     };
     let url = parse_http_url(&raw_base)?;
     let model = if cfg.model.trim().is_empty() {
-        "gemini-2.5-flash"
+        "gemini-3.8-flash"
     } else {
         cfg.model.trim()
     };
+
+    let mut generation_config = serde_json::json!({
+        "temperature": 0.2,
+        "maxOutputTokens": 2048,
+        "responseMimeType": "application/json"
+    });
+    if model == "gemini-3.8-flash"
+        || model.starts_with("gemini-3.8-")
+        || model.starts_with("gemini-4-")
+    {
+        if let Some(obj) = generation_config.as_object_mut() {
+            obj.insert(
+                "thinkingConfig".to_string(),
+                serde_json::json!({ "thinkingLevel": "LOW" }),
+            );
+        }
+    }
 
     let payload = serde_json::json!({
         "system_instruction": {
@@ -707,11 +724,7 @@ fn translate_gemini(
         "contents": [
             { "role": "user", "parts": [{ "text": q }] }
         ],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 1024,
-            "responseMimeType": "application/json"
-        }
+        "generationConfig": generation_config
     });
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed to serialize Gemini request: {e}"))?;
@@ -2492,7 +2505,7 @@ mod tests {
     fn gemini_native_response_skips_thoughts_and_rejects_missing_key() {
         let missing_key_cfg = OnlineConfig {
             provider: OnlineProvider::Gemini,
-            model: "gemini-3-flash-preview".to_string(),
+            model: "gemini-3.8-flash".to_string(),
             ..Default::default()
         };
         let err = translate_with_config("apple", &missing_key_cfg, None, None).unwrap_err();
@@ -2508,17 +2521,17 @@ mod tests {
                 }
             }]
         }"#;
-        let res = parse_gemini_response(json, "apple", "gemini-3-flash-preview").unwrap();
+        let res = parse_gemini_response(json, "apple", "gemini-3.8-flash").unwrap();
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].text, "蘋果");
         assert_eq!(res[1].text, "蘋果公司");
         assert_eq!(res[0].pos.as_deref(), Some("Gemini"));
-        assert_eq!(res[0].note.as_deref(), Some("gemini-3-flash-preview"));
+        assert_eq!(res[0].note.as_deref(), Some("gemini-3.8-flash"));
     }
 
     #[test]
     fn winhttp_end_to_end_localhost_mock_for_gemini_native_and_error_sanitization() {
-        // 1) Native Gemini 3 POST generateContent with x-goog-api-key header
+        // 1) Native Gemini 3.8 Flash POST generateContent with x-goog-api-key + thinkingLevel LOW
         let (port_gem, h_gem) = spawn_single_http_mock(
             "HTTP/1.1 200 OK",
             r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking"},{"text":"[\"蘋果\",\"蘋果樹\"]"}]}}]}"#,
@@ -2528,7 +2541,7 @@ mod tests {
             provider: OnlineProvider::Gemini,
             api_key: secret_gem.to_string(),
             base_url: format!("http://127.0.0.1:{port_gem}/v1beta"),
-            model: "gemini-3-flash-preview".to_string(),
+            model: "gemini-3.8-flash".to_string(),
         };
         clear_cache();
         let test_res = test_provider_connection(&cfg_gem).unwrap();
@@ -2536,13 +2549,14 @@ mod tests {
         assert_eq!(test_res.sample_translation, "蘋果");
         let (hdr_gem, body_gem) = h_gem.join().unwrap();
         assert!(
-            hdr_gem.starts_with("POST /v1beta/models/gemini-3-flash-preview:generateContent HTTP/1.")
+            hdr_gem.starts_with("POST /v1beta/models/gemini-3.8-flash:generateContent HTTP/1.")
         );
         assert!(hdr_gem.contains("x-goog-api-key: AIzaGeminiTestKey98765"));
         assert!(body_gem.contains("\"system_instruction\""));
         assert!(body_gem.contains("\"responseMimeType\":\"application/json\""));
+        assert!(body_gem.contains("\"thinkingLevel\":\"LOW\""));
 
-        // 2) HTTP 403 error never leaks the Gemini API key
+        // 2) HTTP 403 error on gemini-4-hydrogen never leaks the Gemini API key
         let (port_err, h_err) = spawn_single_http_mock(
             "HTTP/1.1 403 Forbidden",
             r#"{"error":{"message":"Permission denied for Gemini model."}}"#,
@@ -2551,7 +2565,7 @@ mod tests {
             provider: OnlineProvider::Gemini,
             api_key: secret_gem.to_string(),
             base_url: format!("http://127.0.0.1:{port_err}/v1beta"),
-            model: "gemini-3.1-pro-preview".to_string(),
+            model: "gemini-4-hydrogen".to_string(),
         };
         let err = test_provider_connection(&cfg_err).unwrap_err();
         let _ = h_err.join().unwrap();

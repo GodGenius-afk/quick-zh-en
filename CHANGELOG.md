@@ -2,6 +2,12 @@
 
 All notable changes to **QuickZhEn** are documented in this file.
 
+## [26_1215_7] - 2026-12-15
+### Changed
+- **Updated Default & Quick-Select Gemini Models to `gemini-3.8-flash` + Gemini 4 Lineup** (`src/translator/online.rs`, `src/config.rs`, `ui/index.html`):
+  - Updated the default Google Gemini official model from `gemini-2.5-flash` to `gemini-3.8-flash` (the active entry-tier GA model for new AI Studio accounts), updated `OPENAI_SEND_RECV_TIMEOUT_MS` to `15000`, raised `maxOutputTokens` to `2048`, and added `"thinkingConfig": { "thinkingLevel": "LOW" }` automatically for `gemini-3.8-*` and `gemini-4-*` models for faster, low-latency translation.
+  - Replaced legacy quick-select pills with `Gemini 3.8 Flash` (`gemini-3.8-flash`), `Gemini 3.5 Flash-Lite` (`gemini-3.5-flash-lite`), `Gemini 4 Hydrogen` (`gemini-4-hydrogen`), `Gemini 4 Neon` (`gemini-4-neon`), and `Gemini 4 Carbon` (`gemini-4-carbon`), and updated OpenAI-compatible presets accordingly.
+
 ## [26_1215_6] - 2026-12-15
 ### Fixed
 - **Settings UI `.hidden` Display Bug & Cross-Provider Field Leakage** (`ui/index.html`):

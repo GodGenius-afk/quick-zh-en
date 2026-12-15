@@ -186,7 +186,7 @@
 | B-01 | 預設免費端點警示 | 開啟設定頁，維持「免費公共端點（實驗性）」 | 顯示黃底免責提醒文字，點擊「測試連線」可回傳 `apple → 蘋果` 與延遲毫秒數 | ☐ |
 | B-02 | MyMemory 獨立端點 | 切換為「MyMemory 公開 API」→ 點擊「測試連線」 | 不填 Email 亦可連線成功；選填 Email 欄位顯示為明碼文字欄 | ☐ |
 | B-03 | DeepL / Google Cloud 官方 Key | 切換至 DeepL（或 Google Cloud）→ 貼上自有 Key → 點擊「測試連線」 | 測試未填入 Key 時顯示清楚中文錯誤；填入有效 Key 後通過測試，儲存後頂欄顯示 `離線+DeepL` / `離線+Google API` | ☐ |
-| B-04 | OpenAI 相容 Preset 與本機 Ollama | 切換至「OpenAI 相容／自訂 API」→ 分別點選 `Gemini 3 (相容)` / `DeepSeek` / `Ollama 本機` | Base URL 與 Model 自動填入對應預設值；本機 Ollama（`http://127.0.0.1:11434/v1`）免填 Key 即可測試連線 | ☐ |
+| B-04 | OpenAI 相容 Preset 與本機 Ollama | 切換至「OpenAI 相容／自訂 API」→ 分別點選 `Gemini 3.8 (相容)` / `DeepSeek` / `Ollama 本機` | Base URL 與 Model 自動填入對應預設值；本機 Ollama（`http://127.0.0.1:11434/v1`）免填 Key 即可測試連線 | ☐ |
 | B-05 | 舊設定向後相容性 | 使用舊版 `config.json` 啟動新版程式 | 自動預設為 `builtin_free`，所有原有快捷鍵與開關設定完整保留不遺失 | ☐ |
 | B-06 | 設定面板顯示隔離檢查（v26_1215_6+） | 依序切換 6 種「線上翻譯來源」並觀察面板欄位 | 切換至「免費公共端點」時僅顯示黃底提醒與測試連線，不重疊顯示他牌 Preset 或 `:fx` 提示 | ☐ |
-| B-07 | Google Gemini 2 / 3 原生 API 與自訂網址／模型 | 切換至「Google Gemini 官方 API（Gemini 2 / 3）」→ 點選 `Gemini 3 Flash`／`Gemini 2.0 Flash` 或手動填入模型 ID 與自訂 URL，輸入 Key 後點「測試連線」 | 自動以官方 `:generateContent` 端點測試並回傳結果，儲存後頂欄顯示 `離線+Gemini` | ☐ |
+| B-07 | Google Gemini 3.8 / 4 原生 API 與自訂網址／模型 | 切換至「Google Gemini 官方 API（Gemini 3.8 / 4）」→ 確認預設為 `gemini-3.8-flash`，點選 `Gemini 3.5 Flash-Lite`／`Gemini 4 Hydrogen` 或手動填入模型 ID 與自訂 URL，輸入 Key 後點「測試連線」 | 自動以官方 `:generateContent` 端點測試並回傳結果，儲存後頂欄顯示 `離線+Gemini` | ☐ |

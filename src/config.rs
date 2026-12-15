@@ -174,7 +174,7 @@ mod tests {
         let cfg = Config {
             online_provider: OnlineProvider::Gemini,
             online_api_key: "AIza-test".to_string(),
-            online_api_model: "gemini-3-flash-preview".to_string(),
+            online_api_model: "gemini-3.8-flash".to_string(),
             ..Config::default()
         };
         let json = serde_json::to_string(&cfg).unwrap();

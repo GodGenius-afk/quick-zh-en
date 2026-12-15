@@ -1049,7 +1049,7 @@
             </div>
             <select id="cfgOnlineProvider" class="idle-select">
               <option value="builtin_free">免費公共端點（實驗性）</option>
-              <option value="gemini">Google Gemini 官方 API（Gemini 2 / 3）</option>
+              <option value="gemini">Google Gemini 官方 API（Gemini 3.8 / 4）</option>
               <option value="deepl">DeepL 官方 API</option>
               <option value="google_cloud">Google Cloud Translation API (v2)</option>
               <option value="mymemory">MyMemory 公開 API</option>
@@ -1063,18 +1063,18 @@
 
           <div id="cfgGeminiModelsRow" class="preset-row hidden">
             <span class="preset-label">快速選模型：</span>
-            <button class="preset-btn" type="button" data-model="gemini-3-flash-preview">Gemini 3 Flash</button>
-            <button class="preset-btn" type="button" data-model="gemini-3.1-pro-preview">Gemini 3.1 Pro</button>
-            <button class="preset-btn" type="button" data-model="gemini-2.5-flash">Gemini 2.5 Flash</button>
-            <button class="preset-btn" type="button" data-model="gemini-2.5-pro">Gemini 2.5 Pro</button>
-            <button class="preset-btn" type="button" data-model="gemini-2.0-flash">Gemini 2.0 Flash</button>
+            <button class="preset-btn" type="button" data-model="gemini-3.8-flash">Gemini 3.8 Flash</button>
+            <button class="preset-btn" type="button" data-model="gemini-3.5-flash-lite">Gemini 3.5 Flash-Lite</button>
+            <button class="preset-btn" type="button" data-model="gemini-4-hydrogen">Gemini 4 Hydrogen</button>
+            <button class="preset-btn" type="button" data-model="gemini-4-neon">Gemini 4 Neon</button>
+            <button class="preset-btn" type="button" data-model="gemini-4-carbon">Gemini 4 Carbon</button>
           </div>
 
           <div id="cfgPresetsRow" class="preset-row hidden">
             <span class="preset-label">快速套用：</span>
             <button class="preset-btn" type="button" data-base="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
-            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-3-flash-preview">Gemini 3 (相容)</button>
-            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash">Gemini 2.5 (相容)</button>
+            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-3.8-flash">Gemini 3.8 (相容)</button>
+            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-4-hydrogen">Gemini 4 Hydrogen (相容)</button>
             <button class="preset-btn" type="button" data-base="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
             <button class="preset-btn" type="button" data-base="http://127.0.0.1:11434/v1" data-model="qwen2.5:7b">Ollama 本機</button>
           </div>
@@ -1315,7 +1315,7 @@
           var bModel = btns[i].getAttribute("data-model") || "";
           btns[i].classList.toggle("active", curBase === bBase && curModel === bModel);
         }
-        var curGeminiModel = curModel || "gemini-2.5-flash";
+        var curGeminiModel = curModel || "gemini-3.8-flash";
         var gemBtns = cfgGeminiModelsRow.querySelectorAll(".preset-btn");
         for (var j = 0; j < gemBtns.length; j++) {
           var gModel = gemBtns[j].getAttribute("data-model") || "";
@@ -1342,12 +1342,12 @@
         if (provider === "gemini") {
           cfgBaseUrlLabel.textContent = "自訂 URL";
           cfgApiBaseUrl.placeholder = "選填（預設官方 generativelanguage.googleapis.com/v1beta）";
-          cfgApiModel.placeholder = "gemini-2.5-flash（可手動填入任一 Gemini 2 / 3 模型 ID）";
+          cfgApiModel.placeholder = "gemini-3.8-flash（可手動填入任一 Gemini 3.8 / 4 模型 ID）";
           cfgApiKeyLabel.textContent = "API Key";
           if (cfgToggleKeyBtn.textContent === "顯示") cfgApiKey.type = "password";
           cfgApiKey.placeholder = "貼上 Google AI Studio API Key（AIza...）";
           cfgToggleKeyBtn.classList.remove("hidden");
-          cfgApiHint.textContent = "直連 Google Gemini 官方 generateContent API，支援 Gemini 2 / 3 及手動自訂模型／反向代理 URL。";
+          cfgApiHint.textContent = "直連 Google Gemini 官方 generateContent API，支援 Gemini 3.8 / 4（預設 gemini-3.8-flash）及手動自訂模型／反向代理 URL。";
           cfgApiHint.classList.remove("hidden");
           syncPresetButtonsActive();
         } else if (provider === "mymemory") {
@@ -2025,7 +2025,7 @@
             cfgApiBaseUrl.value = "";
           }
           if (!cfgApiModel.value.trim() || cfgApiModel.value.trim().toLowerCase().indexOf("gemini") !== 0) {
-            cfgApiModel.value = "gemini-2.5-flash";
+            cfgApiModel.value = "gemini-3.8-flash";
           }
         } else if (nextProv === "openai_compat") {
           if (!cfgApiBaseUrl.value.trim()) {
