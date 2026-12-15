@@ -178,6 +178,10 @@ Write-Host "Using ISCC: $resolvedIscc"
 $vcvarsPath = Resolve-VcvarsAll
 Write-Host "Using vcvarsall: $vcvarsPath"
 
+$cargoTargetDir = [Environment]::GetEnvironmentVariable("CARGO_TARGET_DIR")
+if ([string]::IsNullOrWhiteSpace($cargoTargetDir)) {
+    $cargoTargetDir = Join-Path $repoRoot "target"
+}
 $x64DistDir = Join-Path $repoRoot "dist"
 $arm64DistDir = Join-Path $repoRoot "dist-arm64"
 $x64DistExe = Join-Path $x64DistDir "quick-zh-en.exe"
@@ -201,12 +205,12 @@ if (-not $SkipBuild) {
         if (-not (Test-Path -LiteralPath $x64DistDir -PathType Container)) {
             New-Item -ItemType Directory -Force -Path $x64DistDir | Out-Null
         }
-        $x64BuiltExe = Join-Path $repoRoot "target\release\quick-zh-en.exe"
+        $x64BuiltExe = Join-Path $cargoTargetDir "release\quick-zh-en.exe"
         Copy-Item -LiteralPath $x64BuiltExe -Destination $x64DistExe -Force
 
         $x64NeedsDll = Test-ExeNeedsWebView2Dll -VcvarsPath $vcvarsPath -ExePath $x64DistExe
         if ($x64NeedsDll) {
-            $x64BuiltDll = Join-Path $repoRoot "target\release\WebView2Loader.dll"
+            $x64BuiltDll = Join-Path $cargoTargetDir "release\WebView2Loader.dll"
             if (-not (Test-Path -LiteralPath $x64BuiltDll -PathType Leaf)) {
                 throw "x64 executable requires WebView2Loader.dll, but $x64BuiltDll was not found."
             }
@@ -228,12 +232,12 @@ if (-not $SkipBuild) {
         if (-not (Test-Path -LiteralPath $arm64DistDir -PathType Container)) {
             New-Item -ItemType Directory -Force -Path $arm64DistDir | Out-Null
         }
-        $arm64BuiltExe = Join-Path $repoRoot "target\aarch64-pc-windows-msvc\release\quick-zh-en.exe"
+        $arm64BuiltExe = Join-Path $cargoTargetDir "aarch64-pc-windows-msvc\release\quick-zh-en.exe"
         Copy-Item -LiteralPath $arm64BuiltExe -Destination $arm64DistExe -Force
 
         $arm64NeedsDll = Test-ExeNeedsWebView2Dll -VcvarsPath $vcvarsPath -ExePath $arm64DistExe
         if ($arm64NeedsDll) {
-            $arm64BuiltDll = Join-Path $repoRoot "target\aarch64-pc-windows-msvc\release\WebView2Loader.dll"
+            $arm64BuiltDll = Join-Path $cargoTargetDir "aarch64-pc-windows-msvc\release\WebView2Loader.dll"
             if (-not (Test-Path -LiteralPath $arm64BuiltDll -PathType Leaf)) {
                 throw "ARM64 executable requires WebView2Loader.dll, but $arm64BuiltDll was not found."
             }
