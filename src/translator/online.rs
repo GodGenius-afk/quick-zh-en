@@ -29,7 +29,7 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const CONNECT_TIMEOUT_MS: i32 = 2000;
 const SEND_RECV_TIMEOUT_MS: i32 = 4000;
-const OPENAI_SEND_RECV_TIMEOUT_MS: i32 = 8000;
+const OPENAI_SEND_RECV_TIMEOUT_MS: i32 = 10000;
 const CN_SCORE_TIMEOUT_MS: i32 = 2500;
 
 struct WinHttpHandle(*mut c_void);
@@ -337,7 +337,8 @@ fn provider_display_name(provider: OnlineProvider) -> &'static str {
         OnlineProvider::Mymemory => "MyMemory 公開 API",
         OnlineProvider::Deepl => "DeepL 官方 API",
         OnlineProvider::GoogleCloud => "Google Cloud 官方 API",
-        OnlineProvider::OpenaiCompat => "OpenAI 相容 API",
+        OnlineProvider::Gemini => "Google Gemini 官方 API",
+        OnlineProvider::OpenaiCompat => "OpenAI 相容 / 自訂 API",
     }
 }
 
@@ -355,6 +356,7 @@ fn provider_cache_prefix(cfg: &OnlineConfig) -> String {
         OnlineProvider::Mymemory => "mymemory",
         OnlineProvider::Deepl => "deepl",
         OnlineProvider::GoogleCloud => "google_cloud",
+        OnlineProvider::Gemini => "gemini",
         OnlineProvider::OpenaiCompat => "openai_compat",
     };
     let has_key = u8::from(!cfg.api_key.trim().is_empty());
@@ -377,6 +379,7 @@ fn translate_uncached(
         OnlineProvider::Mymemory => translate_mymemory_only(q, direction, cfg),
         OnlineProvider::Deepl => translate_deepl(q, direction, cfg),
         OnlineProvider::GoogleCloud => translate_google_cloud(q, direction, cfg),
+        OnlineProvider::Gemini => translate_gemini(q, direction, cfg),
         OnlineProvider::OpenaiCompat => translate_openai_compat(q, direction, cfg),
     }
 }
@@ -660,6 +663,80 @@ pub fn parse_google_cloud_response(json_str: &str, query: &str) -> Result<Vec<Ca
     Ok(results)
 }
 
+fn translation_system_prompt(direction: TranslationDirection) -> &'static str {
+    match direction {
+        TranslationDirection::EnToZh => {
+            "You are a precise English-to-Traditional-Chinese (Taiwan usage) translator. \
+             Output ONLY a JSON array of 1 to 4 concise translations (most common meaning first). \
+             No explanations, no markdown, no extra text."
+        }
+        TranslationDirection::ZhToEn => {
+            "You are a precise Traditional-Chinese-to-English translator. \
+             Output ONLY a JSON array of 1 to 4 natural English translations (most idiomatic first). \
+             No explanations, no markdown, no extra text."
+        }
+    }
+}
+
+fn translate_gemini(
+    q: &str,
+    direction: TranslationDirection,
+    cfg: &OnlineConfig,
+) -> Result<Vec<Candidate>, String> {
+    let api_key = cfg.api_key.trim();
+    if api_key.is_empty() {
+        return Err("請先填入 Gemini API Key".to_string());
+    }
+    let raw_base = if cfg.base_url.trim().is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta".to_string()
+    } else {
+        let trimmed = cfg.base_url.trim().trim_end_matches('/');
+        trimmed.strip_suffix("/openai").unwrap_or(trimmed).to_string()
+    };
+    let url = parse_http_url(&raw_base)?;
+    let model = if cfg.model.trim().is_empty() {
+        "gemini-2.5-flash"
+    } else {
+        cfg.model.trim()
+    };
+
+    let payload = serde_json::json!({
+        "system_instruction": {
+            "parts": [{ "text": translation_system_prompt(direction) }]
+        },
+        "contents": [
+            { "role": "user", "parts": [{ "text": q }] }
+        ],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 1024,
+            "responseMimeType": "application/json"
+        }
+    });
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize Gemini request: {e}"))?;
+
+    let full_path = format!(
+        "{}/models/{}:generateContent",
+        url.base_path,
+        percent_encode(model)
+    );
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("x-goog-api-key", api_key),
+    ];
+    let resp = winhttp_request(
+        "POST",
+        &url,
+        &full_path,
+        &headers,
+        Some(&body_bytes),
+        CONNECT_TIMEOUT_MS,
+        OPENAI_SEND_RECV_TIMEOUT_MS,
+    )?;
+    parse_gemini_response(&resp, q, model)
+}
+
 fn translate_openai_compat(
     q: &str,
     direction: TranslationDirection,
@@ -682,23 +759,12 @@ fn translate_openai_compat(
         cfg.model.trim()
     };
 
-    let system_prompt = match direction {
-        TranslationDirection::EnToZh => {
-            "You are a precise English-to-Traditional-Chinese (Taiwan usage) translator. \
-             Output ONLY a JSON array of 1 to 4 concise translations (most common meaning first). \
-             No explanations, no markdown, no extra text."
-        }
-        TranslationDirection::ZhToEn => {
-            "You are a precise Traditional-Chinese-to-English translator. \
-             Output ONLY a JSON array of 1 to 4 natural English translations (most idiomatic first). \
-             No explanations, no markdown, no extra text."
-        }
-    };
+    let system_prompt = translation_system_prompt(direction);
 
     let payload = serde_json::json!({
         "model": model,
         "temperature": 0.2,
-        "max_tokens": 256,
+        "max_tokens": 1024,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": q }
@@ -767,25 +833,12 @@ fn strip_list_prefix(line: &str) -> &str {
     s
 }
 
-/// Parses an OpenAI-compatible `/chat/completions` JSON response into `Candidate` items.
-pub fn parse_openai_compat_response(
-    json_str: &str,
+fn parse_llm_translation_content(
+    content: &str,
     query: &str,
-    model_note: &str,
+    pos_label: &'static str,
+    note_label: String,
 ) -> Result<Vec<Candidate>, String> {
-    let root: Value =
-        serde_json::from_str(json_str).map_err(|e| format!("Invalid OpenAI JSON: {e}"))?;
-    let content = root
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "OpenAI response missing choices[0].message.content".to_string())?;
-
     let cleaned = strip_markdown_fences(content);
     let mut raw_items: Vec<String> = Vec::new();
 
@@ -816,12 +869,6 @@ pub fn parse_openai_compat_response(
         }
     }
 
-    let note_label = if model_note.trim().is_empty() {
-        "OpenAI 相容 API".to_string()
-    } else {
-        model_note.trim().to_string()
-    };
-
     let mut results = Vec::new();
     let mut seen = HashSet::new();
     for item in raw_items {
@@ -832,7 +879,7 @@ pub fn parse_openai_compat_response(
         results.push(Candidate {
             text: text.to_string(),
             source_text: query.to_string(),
-            pos: Some("AI 翻譯".to_string()),
+            pos: Some(pos_label.to_string()),
             source: "online",
             note: Some(note_label.clone()),
             freq_score: None,
@@ -846,9 +893,77 @@ pub fn parse_openai_compat_response(
     }
 
     if results.is_empty() {
-        return Err("AI 翻譯未回傳可用結果".to_string());
+        return Err(format!("{pos_label} 未回傳可用結果"));
     }
     Ok(results)
+}
+
+/// Parses an official Google Gemini `:generateContent` JSON response, skipping `thought: true` parts.
+pub fn parse_gemini_response(
+    json_str: &str,
+    query: &str,
+    model_note: &str,
+) -> Result<Vec<Candidate>, String> {
+    let root: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid Gemini JSON: {e}"))?;
+    let parts = root
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Gemini response missing candidates[0].content.parts".to_string())?;
+
+    let mut combined = String::new();
+    for part in parts {
+        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(t) = part.get("text").and_then(Value::as_str) {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(t);
+        }
+    }
+    if combined.trim().is_empty() {
+        return Err("Gemini 回傳內容為空".to_string());
+    }
+
+    let note_label = if model_note.trim().is_empty() {
+        "Gemini".to_string()
+    } else {
+        model_note.trim().to_string()
+    };
+    parse_llm_translation_content(&combined, query, "Gemini", note_label)
+}
+
+/// Parses an OpenAI-compatible `/chat/completions` JSON response into `Candidate` items.
+pub fn parse_openai_compat_response(
+    json_str: &str,
+    query: &str,
+    model_note: &str,
+) -> Result<Vec<Candidate>, String> {
+    let root: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid OpenAI JSON: {e}"))?;
+    let content = root
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OpenAI response missing choices[0].message.content".to_string())?;
+
+    let note_label = if model_note.trim().is_empty() {
+        "OpenAI 相容 API".to_string()
+    } else {
+        model_note.trim().to_string()
+    };
+    parse_llm_translation_content(content, query, "AI 翻譯", note_label)
 }
 
 fn store_in_cache(cache_key: &str, candidates: &[Candidate]) {
@@ -2371,5 +2486,77 @@ mod tests {
             !err_gc.contains(secret_gc),
             "error message must never contain raw API key: {err_gc}"
         );
+    }
+
+    #[test]
+    fn gemini_native_response_skips_thoughts_and_rejects_missing_key() {
+        let missing_key_cfg = OnlineConfig {
+            provider: OnlineProvider::Gemini,
+            model: "gemini-3-flash-preview".to_string(),
+            ..Default::default()
+        };
+        let err = translate_with_config("apple", &missing_key_cfg, None, None).unwrap_err();
+        assert!(err.contains("Gemini API Key"));
+
+        let json = r#"{
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "Internal reasoning should be skipped" },
+                        { "text": "[\"蘋果\", \"蘋果公司\"]" }
+                    ]
+                }
+            }]
+        }"#;
+        let res = parse_gemini_response(json, "apple", "gemini-3-flash-preview").unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].text, "蘋果");
+        assert_eq!(res[1].text, "蘋果公司");
+        assert_eq!(res[0].pos.as_deref(), Some("Gemini"));
+        assert_eq!(res[0].note.as_deref(), Some("gemini-3-flash-preview"));
+    }
+
+    #[test]
+    fn winhttp_end_to_end_localhost_mock_for_gemini_native_and_error_sanitization() {
+        // 1) Native Gemini 3 POST generateContent with x-goog-api-key header
+        let (port_gem, h_gem) = spawn_single_http_mock(
+            "HTTP/1.1 200 OK",
+            r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking"},{"text":"[\"蘋果\",\"蘋果樹\"]"}]}}]}"#,
+        );
+        let secret_gem = "AIzaGeminiTestKey98765";
+        let cfg_gem = OnlineConfig {
+            provider: OnlineProvider::Gemini,
+            api_key: secret_gem.to_string(),
+            base_url: format!("http://127.0.0.1:{port_gem}/v1beta"),
+            model: "gemini-3-flash-preview".to_string(),
+        };
+        clear_cache();
+        let test_res = test_provider_connection(&cfg_gem).unwrap();
+        assert_eq!(test_res.sample_query, "apple");
+        assert_eq!(test_res.sample_translation, "蘋果");
+        let (hdr_gem, body_gem) = h_gem.join().unwrap();
+        assert!(
+            hdr_gem.starts_with("POST /v1beta/models/gemini-3-flash-preview:generateContent HTTP/1.")
+        );
+        assert!(hdr_gem.contains("x-goog-api-key: AIzaGeminiTestKey98765"));
+        assert!(body_gem.contains("\"system_instruction\""));
+        assert!(body_gem.contains("\"responseMimeType\":\"application/json\""));
+
+        // 2) HTTP 403 error never leaks the Gemini API key
+        let (port_err, h_err) = spawn_single_http_mock(
+            "HTTP/1.1 403 Forbidden",
+            r#"{"error":{"message":"Permission denied for Gemini model."}}"#,
+        );
+        let cfg_err = OnlineConfig {
+            provider: OnlineProvider::Gemini,
+            api_key: secret_gem.to_string(),
+            base_url: format!("http://127.0.0.1:{port_err}/v1beta"),
+            model: "gemini-3.1-pro-preview".to_string(),
+        };
+        let err = test_provider_connection(&cfg_err).unwrap_err();
+        let _ = h_err.join().unwrap();
+        assert!(err.contains("HTTP status 403"));
+        assert!(err.contains("Permission denied for Gemini model"));
+        assert!(!err.contains(secret_gem));
     }
 }

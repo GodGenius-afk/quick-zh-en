@@ -14,6 +14,7 @@ pub enum OnlineProvider {
     Mymemory,
     Deepl,
     GoogleCloud,
+    Gemini,
     OpenaiCompat,
 }
 
@@ -166,6 +167,20 @@ mod tests {
         assert!(parsed.online_api_key.is_empty());
         assert!(parsed.online_api_base_url.is_empty());
         assert!(parsed.online_api_model.is_empty());
+    }
+
+    #[test]
+    fn gemini_provider_serializes_and_deserializes_cleanly() {
+        let cfg = Config {
+            online_provider: OnlineProvider::Gemini,
+            online_api_key: "AIza-test".to_string(),
+            online_api_model: "gemini-3-flash-preview".to_string(),
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""online_provider":"gemini""#));
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
     }
 
     #[test]

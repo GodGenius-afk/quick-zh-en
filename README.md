@@ -16,7 +16,7 @@
 - **自動雙向偵測（中文 ⇄ 英文）**：
   - **中翻英（`Zh → En`）**：離線 CC-CEDICT（113,872 詞條）0ms 即時出字 + 線上 Google 翻譯（`dt=t&dt=bd` 含詞性同義詞）與 MyMemory 250ms 防抖備援，並依 **Google 英文語料庫前 60,000 字 Zipf 詞頻** 將最常用單字排在最前面（標註 `極常用`／`常用`／`一般`／`罕見`）。
   - **英翻中（`En → Zh`）**：融合 **ECDICT + WordNet COW + CC-CEDICT** 與 **OpenCC `s2twp` 台灣正體在地化**（64,967 核心詞頭 + 48,029 詞形還原），離線即可呈現真實詞性（名詞／動詞／形容詞…）與詞形自動還原（如 `running → run`、`went → go`）；線上同時結合 Google `dt=bd` 詞義代表度權重與 60,000 詞繁體中文詞頻排序（支援反譯碰撞過濾與最多 24 筆可捲動釋義）。
-  - **自備官方翻譯 API（BYOK）與連線測試**：支援於設定頁面自由選擇 **DeepL 官方 API**、**Google Cloud Translation v2 API**、**MyMemory 公開 API**、**OpenAI 相容端點**（內建一鍵套用 OpenAI、Gemini、DeepSeek、本機 Ollama）或預設公共端點，並內建即時 **「測試連線」** 驗證適配性；亦可一鍵切換為 **100% 純離線模式**。
+  - **自備官方翻譯 API（BYOK）與連線測試**：支援於設定頁面自由選擇 **Google Gemini 官方 API（Gemini 2 / 3，含一鍵切換模型與自訂 URL）**、**DeepL 官方 API**、**Google Cloud Translation v2 API**、**MyMemory 公開 API**、**OpenAI 相容／自訂端點**（OpenAI、Gemini、DeepSeek、本機 Ollama）或預設公共端點，並內建即時 **「測試連線」** 驗證適配性；亦可一鍵切換為 **100% 純離線模式**。
 - **長句自動多行展開**：偵測到輸入或翻譯為句子／長片語時，自動展開多行完整顯示譯文與原文（不以 `...` 截斷），短單字則維持精簡 Spotlight 單行卡片。
 - **極速鍵盤流 & 微軟注音相容**：
   - 預設全域快捷鍵 `Alt + Space`（可在設定自訂）於滑鼠所在螢幕置中喚出。
@@ -46,7 +46,7 @@
 
 ## 下載與安裝
 
-請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1215_5`）：
+請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1215_6`）：
 
 - **一般使用者（推薦）**：下載 `QuickZhEn-Setup-<版本>-Universal.exe`（自動偵測 x64 / ARM64、免 UAC 權限、繁體中文精靈介面，覆蓋安裝會自動停止舊程序）。
 - **更新方式（升級舊版）**：**不需先解除安裝**，只要下載並直接執行新版 `Setup.exe`（如 `QuickZhEn-Setup-<版本>-Universal.exe`）即可原地覆蓋更新；安裝程式會自動關閉背景執行中的舊版程式、清除舊版殘留 `WebView2Loader.dll`，並完整保留 `%APPDATA%\quick-zh-en\config.json` 內的既有設定。
@@ -101,7 +101,7 @@
 - 安裝 Visual Studio Build Tools（勾選 **Desktop development with C++**，若需編譯 ARM64 請加選 **MSVC C++ ARM64/ARM64EC build tools**）。
 - *(選用，僅打包安裝檔需要)* 安裝 [Inno Setup 6](https://jrsoftware.org/isinfo.php)。
 
-### 2. 執行單元測試（目前共 63 項）
+### 2. 執行單元測試（目前共 66 項）
 ```powershell
 cargo test
 ```
@@ -118,7 +118,7 @@ cargo build --release --target aarch64-pc-windows-msvc
 ### 4. 一鍵測試、編譯並產出全部安裝包與免安裝 ZIP
 ```powershell
 # 產出 Universal / x64 / arm64 安裝檔與 Portable ZIP 至 release\<版號>\
-powershell -ExecutionPolicy Bypass -File installer\build-installers.ps1 -Version 26_1215_5 -Target all
+powershell -ExecutionPolicy Bypass -File installer\build-installers.ps1 -Version 26_1215_6 -Target all
 ```
 
 ---
@@ -159,7 +159,7 @@ quick-zh-en/
 - **服務條款與可用性風險**：自動化查詢非官方公開端點可能受限於來源端之速率限制（`HTTP 429`）、介面格式變更或服務條款（ToS）限制；使用者應自行評估使用風險並遵守相關服務條款。
 - **純離線與自備官方 API Key 選項**：
   - 您可隨時於設定面板將 **「啟用線上翻譯備援」** 關閉，切換為 **100% 純離線模式**（僅使用本機內嵌多源詞典與詞頻表，不發出任何網路請求）。
-  - 自 `v26_1215_5` 起，亦可於設定中選擇 **BYOK（自備官方 API Key）**，改用您自己申請的官方 **DeepL API**、**Google Cloud Translation API**、**MyMemory** 或 **OpenAI 相容 API**（OpenAI / Gemini / DeepSeek / 本機 Ollama 等）。
+  - 自 `v26_1215_5`／`v26_1215_6` 起，亦可於設定中選擇 **BYOK（自備官方 API Key）**，改用您自己申請的 **Google Gemini 官方 API（Gemini 2 / 3）**、**DeepL API**、**Google Cloud Translation API**、**MyMemory** 或 **OpenAI 相容／自訂 API**（OpenAI / DeepSeek / 本機 Ollama 等）。
 
 ---
 

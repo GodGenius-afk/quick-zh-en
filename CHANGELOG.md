@@ -2,6 +2,16 @@
 
 All notable changes to **QuickZhEn** are documented in this file.
 
+## [26_1215_6] - 2026-12-15
+### Fixed
+- **Settings UI `.hidden` Display Bug & Cross-Provider Field Leakage** (`ui/index.html`):
+  - Added global `.hidden { display: none !important; }` rule so inactive provider fields (Experimental warning notice, OpenAI presets, Base URL, Model, and API Key/Email controls) cleanly collapse instead of rendering simultaneously.
+  - Cleared incompatible `online_api_base_url` / `online_api_model` values when switching providers or collecting IPC payloads.
+### Added
+- **Native Google Gemini 2 / 3 Official API Support** (`src/config.rs`, `src/translator/online.rs`, `src/translator/mod.rs`, `ui/index.html`):
+  - Added first-class `OnlineProvider::Gemini` (`Google Gemini 官方 API（Gemini 2 / 3）`) calling `POST <base_url>/models/<model>:generateContent` with `x-goog-api-key`, `system_instruction`, `responseMimeType: "application/json"`, `maxOutputTokens: 1024`, and `thought: true` reasoning-part filtering (`parse_gemini_response`).
+  - Added 1-click Gemini model pills (`Gemini 3 Flash`, `Gemini 3.1 Pro`, `Gemini 2.5 Flash`, `Gemini 2.5 Pro`, `Gemini 2.0 Flash`) plus manual model ID and optional custom/proxy URL inputs, `離線+Gemini` topbar badge, and `66` total passing Rust unit tests (including native Gemini WinHTTP localhost mock verification).
+
 ## [26_1215_5] - 2026-12-15
 ### Added
 - **Bring Your Own Key (BYOK) Multi-Provider Online Translation** (`src/config.rs`, `src/translator/online.rs`, `src/translator/mod.rs`):

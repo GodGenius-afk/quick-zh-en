@@ -407,7 +407,7 @@ fn run_worker_loop(
 fn is_generic_online_primary(pos: Option<&str>) -> bool {
     matches!(
         pos,
-        Some("線上翻譯" | "DeepL" | "Google API" | "MyMemory" | "AI 翻譯")
+        Some("線上翻譯" | "DeepL" | "Google API" | "MyMemory" | "Gemini" | "AI 翻譯")
     )
 }
 

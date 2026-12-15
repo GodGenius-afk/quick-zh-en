@@ -239,8 +239,9 @@
     }
 
     .search-view.hidden,
-    .settings-view.hidden {
-      display: none;
+    .settings-view.hidden,
+    .hidden {
+      display: none !important;
     }
 
     .results-list {
@@ -1048,10 +1049,11 @@
             </div>
             <select id="cfgOnlineProvider" class="idle-select">
               <option value="builtin_free">免費公共端點（實驗性）</option>
-              <option value="mymemory">MyMemory 公開 API</option>
+              <option value="gemini">Google Gemini 官方 API（Gemini 2 / 3）</option>
               <option value="deepl">DeepL 官方 API</option>
-              <option value="google_cloud">Google Cloud 官方 API</option>
-              <option value="openai_compat">OpenAI 相容 API</option>
+              <option value="google_cloud">Google Cloud Translation API (v2)</option>
+              <option value="mymemory">MyMemory 公開 API</option>
+              <option value="openai_compat">OpenAI 相容 / 自訂 API</option>
             </select>
           </div>
 
@@ -1059,16 +1061,26 @@
             ⚠ 預設免費端點屬於非官方公開介面，可能受限流或服務條款（ToS）限制；若重視長期穩定與合規，建議改用上方官方 API 或關閉線上備援切換為純離線模式。
           </div>
 
+          <div id="cfgGeminiModelsRow" class="preset-row hidden">
+            <span class="preset-label">快速選模型：</span>
+            <button class="preset-btn" type="button" data-model="gemini-3-flash-preview">Gemini 3 Flash</button>
+            <button class="preset-btn" type="button" data-model="gemini-3.1-pro-preview">Gemini 3.1 Pro</button>
+            <button class="preset-btn" type="button" data-model="gemini-2.5-flash">Gemini 2.5 Flash</button>
+            <button class="preset-btn" type="button" data-model="gemini-2.5-pro">Gemini 2.5 Pro</button>
+            <button class="preset-btn" type="button" data-model="gemini-2.0-flash">Gemini 2.0 Flash</button>
+          </div>
+
           <div id="cfgPresetsRow" class="preset-row hidden">
             <span class="preset-label">快速套用：</span>
             <button class="preset-btn" type="button" data-base="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
-            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash">Gemini</button>
+            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-3-flash-preview">Gemini 3 (相容)</button>
+            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash">Gemini 2.5 (相容)</button>
             <button class="preset-btn" type="button" data-base="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
             <button class="preset-btn" type="button" data-base="http://127.0.0.1:11434/v1" data-model="qwen2.5:7b">Ollama 本機</button>
           </div>
 
           <div id="cfgBaseUrlRow" class="api-field-row hidden">
-            <span class="api-field-label">Base URL</span>
+            <span id="cfgBaseUrlLabel" class="api-field-label">Base URL</span>
             <div class="api-input-wrap">
               <input id="cfgApiBaseUrl" class="api-text-input" type="text" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" />
             </div>
@@ -1188,8 +1200,10 @@
       var cfgApiPanel = document.getElementById("cfgApiPanel");
       var cfgOnlineProvider = document.getElementById("cfgOnlineProvider");
       var cfgBuiltinNotice = document.getElementById("cfgBuiltinNotice");
+      var cfgGeminiModelsRow = document.getElementById("cfgGeminiModelsRow");
       var cfgPresetsRow = document.getElementById("cfgPresetsRow");
       var cfgBaseUrlRow = document.getElementById("cfgBaseUrlRow");
+      var cfgBaseUrlLabel = document.getElementById("cfgBaseUrlLabel");
       var cfgApiBaseUrl = document.getElementById("cfgApiBaseUrl");
       var cfgModelRow = document.getElementById("cfgModelRow");
       var cfgApiModel = document.getElementById("cfgApiModel");
@@ -1257,9 +1271,10 @@
           modePill.textContent = "僅離線";
         } else {
           var p = currentConfig.online_provider || "builtin_free";
-          if (p === "deepl") modePill.textContent = "離線+DeepL";
+          if (p === "gemini") modePill.textContent = "離線+Gemini";
+          else if (p === "deepl") modePill.textContent = "離線+DeepL";
           else if (p === "google_cloud") modePill.textContent = "離線+Google API";
-          else if (p === "openai_compat") modePill.textContent = "離線+AI API";
+          else if (p === "openai_compat") modePill.textContent = "離線+自訂API";
           else if (p === "mymemory") modePill.textContent = "離線+MyMemory";
           else modePill.textContent = "離線+線上";
         }
@@ -1300,6 +1315,12 @@
           var bModel = btns[i].getAttribute("data-model") || "";
           btns[i].classList.toggle("active", curBase === bBase && curModel === bModel);
         }
+        var curGeminiModel = curModel || "gemini-2.5-flash";
+        var gemBtns = cfgGeminiModelsRow.querySelectorAll(".preset-btn");
+        for (var j = 0; j < gemBtns.length; j++) {
+          var gModel = gemBtns[j].getAttribute("data-model") || "";
+          gemBtns[j].classList.toggle("active", curGeminiModel === gModel);
+        }
       }
 
       function syncApiFieldsVisibility() {
@@ -1312,12 +1333,24 @@
 
         var provider = cfgOnlineProvider.value || "builtin_free";
         cfgBuiltinNotice.classList.toggle("hidden", provider !== "builtin_free");
+        cfgGeminiModelsRow.classList.toggle("hidden", provider !== "gemini");
         cfgPresetsRow.classList.toggle("hidden", provider !== "openai_compat");
-        cfgBaseUrlRow.classList.toggle("hidden", provider !== "openai_compat");
-        cfgModelRow.classList.toggle("hidden", provider !== "openai_compat");
+        cfgBaseUrlRow.classList.toggle("hidden", provider !== "openai_compat" && provider !== "gemini");
+        cfgModelRow.classList.toggle("hidden", provider !== "openai_compat" && provider !== "gemini");
         cfgApiKeyRow.classList.toggle("hidden", provider === "builtin_free");
 
-        if (provider === "mymemory") {
+        if (provider === "gemini") {
+          cfgBaseUrlLabel.textContent = "自訂 URL";
+          cfgApiBaseUrl.placeholder = "選填（預設官方 generativelanguage.googleapis.com/v1beta）";
+          cfgApiModel.placeholder = "gemini-2.5-flash（可手動填入任一 Gemini 2 / 3 模型 ID）";
+          cfgApiKeyLabel.textContent = "API Key";
+          if (cfgToggleKeyBtn.textContent === "顯示") cfgApiKey.type = "password";
+          cfgApiKey.placeholder = "貼上 Google AI Studio API Key（AIza...）";
+          cfgToggleKeyBtn.classList.remove("hidden");
+          cfgApiHint.textContent = "直連 Google Gemini 官方 generateContent API，支援 Gemini 2 / 3 及手動自訂模型／反向代理 URL。";
+          cfgApiHint.classList.remove("hidden");
+          syncPresetButtonsActive();
+        } else if (provider === "mymemory") {
           cfgApiKeyLabel.textContent = "選填 Email";
           cfgApiKey.type = "text";
           cfgApiKey.placeholder = "選填 Email（每日額度 5,000 → 50,000 字元）";
@@ -1339,11 +1372,14 @@
           cfgApiHint.textContent = "使用官方 translation.googleapis.com/language/translate/v2 端點，計費依您的 Google Cloud 專案。";
           cfgApiHint.classList.remove("hidden");
         } else if (provider === "openai_compat") {
+          cfgBaseUrlLabel.textContent = "Base URL";
+          cfgApiBaseUrl.placeholder = "https://api.openai.com/v1";
+          cfgApiModel.placeholder = "gpt-4o-mini";
           cfgApiKeyLabel.textContent = "API Key";
           if (cfgToggleKeyBtn.textContent === "顯示") cfgApiKey.type = "password";
           cfgApiKey.placeholder = "貼上 API Key（本機 Ollama / LM Studio 可留空）";
           cfgToggleKeyBtn.classList.remove("hidden");
-          cfgApiHint.textContent = "支援所有 OpenAI Chat Completions 相容服務（OpenAI、Gemini、DeepSeek、Ollama 本機模型）。";
+          cfgApiHint.textContent = "支援所有 OpenAI Chat Completions 相容與自訂端點（OpenAI、Gemini、DeepSeek、Ollama 本機模型）。";
           cfgApiHint.classList.remove("hidden");
           syncPresetButtonsActive();
         } else {
@@ -1393,6 +1429,8 @@
         if (isNaN(idleVal)) {
           idleVal = 180;
         }
+        var provider = cfgOnlineProvider.value || "builtin_free";
+        var needsUrlModel = provider === "gemini" || provider === "openai_compat";
         return {
           hotkey: hotkeyVal || "Alt+Space",
           auto_start: Boolean(cfgAutoStart.checked),
@@ -1400,10 +1438,10 @@
           online_enabled: Boolean(cfgOnlineEnabled.checked),
           sort_by_frequency: Boolean(cfgSortByFrequency.checked),
           idle_unload_secs: idleVal,
-          online_provider: cfgOnlineProvider.value || "builtin_free",
-          online_api_key: cfgApiKey.value.trim(),
-          online_api_base_url: cfgApiBaseUrl.value.trim(),
-          online_api_model: cfgApiModel.value.trim()
+          online_provider: provider,
+          online_api_key: provider === "builtin_free" ? "" : cfgApiKey.value.trim(),
+          online_api_base_url: needsUrlModel ? cfgApiBaseUrl.value.trim() : "",
+          online_api_model: needsUrlModel ? cfgApiModel.value.trim() : ""
         };
       }
 
@@ -1476,6 +1514,7 @@
             pos !== "DeepL" &&
             pos !== "Google API" &&
             pos !== "MyMemory" &&
+            pos !== "Gemini" &&
             pos !== "AI 翻譯"
         );
       }
@@ -1974,11 +2013,37 @@
 
       cfgOnlineProvider.addEventListener("change", function () {
         clearTestStatus();
-        if (cfgOnlineProvider.value === "openai_compat" && !cfgApiBaseUrl.value.trim()) {
-          cfgApiBaseUrl.value = "https://api.openai.com/v1";
-          cfgApiModel.value = cfgApiModel.value.trim() || "gpt-4o-mini";
+        var nextProv = cfgOnlineProvider.value;
+        if (nextProv === "gemini") {
+          var curBase = cfgApiBaseUrl.value.trim().toLowerCase();
+          if (
+            curBase.indexOf("/openai") !== -1 ||
+            curBase.indexOf("api.openai.com") !== -1 ||
+            curBase.indexOf("api.deepseek.com") !== -1 ||
+            curBase.indexOf("127.0.0.1:11434") !== -1
+          ) {
+            cfgApiBaseUrl.value = "";
+          }
+          if (!cfgApiModel.value.trim() || cfgApiModel.value.trim().toLowerCase().indexOf("gemini") !== 0) {
+            cfgApiModel.value = "gemini-2.5-flash";
+          }
+        } else if (nextProv === "openai_compat") {
+          if (!cfgApiBaseUrl.value.trim()) {
+            cfgApiBaseUrl.value = "https://api.openai.com/v1";
+          }
+          if (!cfgApiModel.value.trim()) {
+            cfgApiModel.value = "gpt-4o-mini";
+          }
         }
         syncApiFieldsVisibility();
+      });
+
+      cfgGeminiModelsRow.addEventListener("click", function (e) {
+        var btn = e.target.closest(".preset-btn");
+        if (!btn) return;
+        cfgApiModel.value = btn.getAttribute("data-model") || "";
+        clearTestStatus();
+        syncPresetButtonsActive();
       });
 
       cfgPresetsRow.addEventListener("click", function (e) {
