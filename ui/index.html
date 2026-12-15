@@ -560,6 +560,22 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
+      max-height: 465px;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+
+    .settings-view::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    .settings-view::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .settings-view::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.16);
+      border-radius: 999px;
     }
 
     .settings-header {
@@ -756,6 +772,171 @@
       opacity: 0.5;
       cursor: default;
     }
+
+    /* BYOK Online Provider Section */
+    .api-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.035);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      min-width: 0;
+    }
+
+    .api-panel.hidden {
+      display: none;
+    }
+
+    .api-notice {
+      font-size: 11px;
+      line-height: 1.45;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: rgba(245, 158, 11, 0.12);
+      border: 1px solid rgba(245, 158, 11, 0.25);
+      color: #fcd34d;
+    }
+
+    .api-field-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .api-field-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      min-width: 78px;
+    }
+
+    .api-input-wrap {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .api-text-input {
+      flex: 1;
+      min-width: 0;
+      width: 100%;
+      padding: 5px 9px;
+      border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(15, 16, 20, 0.72);
+      color: var(--text-primary);
+      font-family: "Segoe UI", Consolas, monospace;
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    .api-text-input:focus {
+      border-color: var(--accent);
+    }
+
+    .api-eye-btn {
+      flex-shrink: 0;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .api-eye-btn:hover {
+      background: rgba(255, 255, 255, 0.13);
+      color: var(--text-primary);
+    }
+
+    .preset-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .preset-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-right: 2px;
+    }
+
+    .preset-btn {
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .preset-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: var(--text-primary);
+    }
+
+    .preset-btn.active {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: rgba(59, 130, 246, 0.55);
+      color: var(--accent-text);
+    }
+
+    .api-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    .api-test-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      padding-top: 2px;
+    }
+
+    .btn-test {
+      padding: 4px 10px;
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+
+    .api-test-status {
+      flex: 1;
+      min-width: 0;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .api-test-status.ok {
+      color: var(--success);
+    }
+
+    .api-test-status.err {
+      color: var(--danger);
+    }
+
+    .api-test-status.pending {
+      color: var(--accent-text);
+    }
   </style>
 </head>
 <body>
@@ -859,6 +1040,63 @@
           </label>
         </div>
 
+        <div id="cfgApiPanel" class="api-panel">
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>線上翻譯來源</strong>
+              <span>可切換自備官方 API Key（BYOK）或公共端點</span>
+            </div>
+            <select id="cfgOnlineProvider" class="idle-select">
+              <option value="builtin_free">免費公共端點（實驗性）</option>
+              <option value="mymemory">MyMemory 公開 API</option>
+              <option value="deepl">DeepL 官方 API</option>
+              <option value="google_cloud">Google Cloud 官方 API</option>
+              <option value="openai_compat">OpenAI 相容 API</option>
+            </select>
+          </div>
+
+          <div id="cfgBuiltinNotice" class="api-notice">
+            ⚠ 預設免費端點屬於非官方公開介面，可能受限流或服務條款（ToS）限制；若重視長期穩定與合規，建議改用上方官方 API 或關閉線上備援切換為純離線模式。
+          </div>
+
+          <div id="cfgPresetsRow" class="preset-row hidden">
+            <span class="preset-label">快速套用：</span>
+            <button class="preset-btn" type="button" data-base="https://api.openai.com/v1" data-model="gpt-4o-mini">OpenAI</button>
+            <button class="preset-btn" type="button" data-base="https://generativelanguage.googleapis.com/v1beta/openai" data-model="gemini-2.5-flash">Gemini</button>
+            <button class="preset-btn" type="button" data-base="https://api.deepseek.com/v1" data-model="deepseek-chat">DeepSeek</button>
+            <button class="preset-btn" type="button" data-base="http://127.0.0.1:11434/v1" data-model="qwen2.5:7b">Ollama 本機</button>
+          </div>
+
+          <div id="cfgBaseUrlRow" class="api-field-row hidden">
+            <span class="api-field-label">Base URL</span>
+            <div class="api-input-wrap">
+              <input id="cfgApiBaseUrl" class="api-text-input" type="text" placeholder="https://api.openai.com/v1" autocomplete="off" spellcheck="false" />
+            </div>
+          </div>
+
+          <div id="cfgModelRow" class="api-field-row hidden">
+            <span class="api-field-label">模型 Model</span>
+            <div class="api-input-wrap">
+              <input id="cfgApiModel" class="api-text-input" type="text" placeholder="gpt-4o-mini" autocomplete="off" spellcheck="false" />
+            </div>
+          </div>
+
+          <div id="cfgApiKeyRow" class="api-field-row hidden">
+            <span id="cfgApiKeyLabel" class="api-field-label">API Key</span>
+            <div class="api-input-wrap">
+              <input id="cfgApiKey" class="api-text-input" type="password" placeholder="貼上您的 API Key" autocomplete="off" spellcheck="false" />
+              <button id="cfgToggleKeyBtn" class="api-eye-btn" type="button">顯示</button>
+            </div>
+          </div>
+
+          <div id="cfgApiHint" class="api-hint hidden"></div>
+
+          <div id="cfgApiTestRow" class="api-test-row">
+            <button id="cfgTestApiBtn" class="btn btn-test" type="button">測試連線</button>
+            <span id="cfgTestStatus" class="api-test-status"></span>
+          </div>
+        </div>
+
         <div class="setting-row">
           <div class="setting-label">
             <strong>依常用度自動排序</strong>
@@ -904,7 +1142,11 @@
         auto_paste: true,
         online_enabled: true,
         sort_by_frequency: true,
-        idle_unload_secs: 180
+        idle_unload_secs: 180,
+        online_provider: "builtin_free",
+        online_api_key: "",
+        online_api_base_url: "",
+        online_api_model: ""
       };
 
       var currentConfig = Object.assign({}, DEFAULT_CONFIG);
@@ -943,6 +1185,21 @@
       var cfgAutoStart = document.getElementById("cfgAutoStart");
       var cfgAutoPaste = document.getElementById("cfgAutoPaste");
       var cfgOnlineEnabled = document.getElementById("cfgOnlineEnabled");
+      var cfgApiPanel = document.getElementById("cfgApiPanel");
+      var cfgOnlineProvider = document.getElementById("cfgOnlineProvider");
+      var cfgBuiltinNotice = document.getElementById("cfgBuiltinNotice");
+      var cfgPresetsRow = document.getElementById("cfgPresetsRow");
+      var cfgBaseUrlRow = document.getElementById("cfgBaseUrlRow");
+      var cfgApiBaseUrl = document.getElementById("cfgApiBaseUrl");
+      var cfgModelRow = document.getElementById("cfgModelRow");
+      var cfgApiModel = document.getElementById("cfgApiModel");
+      var cfgApiKeyRow = document.getElementById("cfgApiKeyRow");
+      var cfgApiKeyLabel = document.getElementById("cfgApiKeyLabel");
+      var cfgApiKey = document.getElementById("cfgApiKey");
+      var cfgToggleKeyBtn = document.getElementById("cfgToggleKeyBtn");
+      var cfgApiHint = document.getElementById("cfgApiHint");
+      var cfgTestApiBtn = document.getElementById("cfgTestApiBtn");
+      var cfgTestStatus = document.getElementById("cfgTestStatus");
       var cfgSortByFrequency = document.getElementById("cfgSortByFrequency");
       var cfgIdleUnload = document.getElementById("cfgIdleUnload");
       var cfgFeedback = document.getElementById("cfgFeedback");
@@ -968,7 +1225,7 @@
       function clampHeight(h) {
         var rounded = Math.ceil(h);
         if (rounded < 72) return 72;
-        if (rounded > 440) return 440;
+        if (rounded > 540) return 540;
         return rounded;
       }
 
@@ -996,7 +1253,16 @@
 
       function updateModePill() {
         var onlineOn = Boolean(currentConfig.online_enabled);
-        modePill.textContent = onlineOn ? "離線+線上" : "僅離線";
+        if (!onlineOn) {
+          modePill.textContent = "僅離線";
+        } else {
+          var p = currentConfig.online_provider || "builtin_free";
+          if (p === "deepl") modePill.textContent = "離線+DeepL";
+          else if (p === "google_cloud") modePill.textContent = "離線+Google API";
+          else if (p === "openai_compat") modePill.textContent = "離線+AI API";
+          else if (p === "mymemory") modePill.textContent = "離線+MyMemory";
+          else modePill.textContent = "離線+線上";
+        }
         modePill.classList.toggle("online", onlineOn);
       }
 
@@ -1018,12 +1284,87 @@
         }
       }
 
+      function clearTestStatus() {
+        cfgTestApiBtn.disabled = false;
+        cfgTestStatus.textContent = "";
+        cfgTestStatus.className = "api-test-status";
+        cfgTestStatus.title = "";
+      }
+
+      function syncPresetButtonsActive() {
+        var curBase = cfgApiBaseUrl.value.trim().replace(/\/+$/, "");
+        var curModel = cfgApiModel.value.trim();
+        var btns = cfgPresetsRow.querySelectorAll(".preset-btn");
+        for (var i = 0; i < btns.length; i++) {
+          var bBase = (btns[i].getAttribute("data-base") || "").replace(/\/+$/, "");
+          var bModel = btns[i].getAttribute("data-model") || "";
+          btns[i].classList.toggle("active", curBase === bBase && curModel === bModel);
+        }
+      }
+
+      function syncApiFieldsVisibility() {
+        var onlineOn = Boolean(cfgOnlineEnabled.checked);
+        cfgApiPanel.classList.toggle("hidden", !onlineOn);
+        if (!onlineOn) {
+          scheduleResize();
+          return;
+        }
+
+        var provider = cfgOnlineProvider.value || "builtin_free";
+        cfgBuiltinNotice.classList.toggle("hidden", provider !== "builtin_free");
+        cfgPresetsRow.classList.toggle("hidden", provider !== "openai_compat");
+        cfgBaseUrlRow.classList.toggle("hidden", provider !== "openai_compat");
+        cfgModelRow.classList.toggle("hidden", provider !== "openai_compat");
+        cfgApiKeyRow.classList.toggle("hidden", provider === "builtin_free");
+
+        if (provider === "mymemory") {
+          cfgApiKeyLabel.textContent = "選填 Email";
+          cfgApiKey.type = "text";
+          cfgApiKey.placeholder = "選填 Email（每日額度 5,000 → 50,000 字元）";
+          cfgToggleKeyBtn.classList.add("hidden");
+          cfgApiHint.textContent = "MyMemory 為公開翻譯 API；不填 Email 亦可免費測試與使用。";
+          cfgApiHint.classList.remove("hidden");
+        } else if (provider === "deepl") {
+          cfgApiKeyLabel.textContent = "API Key";
+          if (cfgToggleKeyBtn.textContent === "顯示") cfgApiKey.type = "password";
+          cfgApiKey.placeholder = "貼上 DeepL API Key（免費版結尾為 :fx）";
+          cfgToggleKeyBtn.classList.remove("hidden");
+          cfgApiHint.textContent = "結尾為 :fx 會自動連接 api-free.deepl.com，付費版自動連接 api.deepl.com。";
+          cfgApiHint.classList.remove("hidden");
+        } else if (provider === "google_cloud") {
+          cfgApiKeyLabel.textContent = "API Key";
+          if (cfgToggleKeyBtn.textContent === "顯示") cfgApiKey.type = "password";
+          cfgApiKey.placeholder = "貼上 Google Cloud Translation v2 API Key";
+          cfgToggleKeyBtn.classList.remove("hidden");
+          cfgApiHint.textContent = "使用官方 translation.googleapis.com/language/translate/v2 端點，計費依您的 Google Cloud 專案。";
+          cfgApiHint.classList.remove("hidden");
+        } else if (provider === "openai_compat") {
+          cfgApiKeyLabel.textContent = "API Key";
+          if (cfgToggleKeyBtn.textContent === "顯示") cfgApiKey.type = "password";
+          cfgApiKey.placeholder = "貼上 API Key（本機 Ollama / LM Studio 可留空）";
+          cfgToggleKeyBtn.classList.remove("hidden");
+          cfgApiHint.textContent = "支援所有 OpenAI Chat Completions 相容服務（OpenAI、Gemini、DeepSeek、Ollama 本機模型）。";
+          cfgApiHint.classList.remove("hidden");
+          syncPresetButtonsActive();
+        } else {
+          cfgApiHint.classList.add("hidden");
+        }
+
+        scheduleResize();
+      }
+
       function populateSettingsForm(cfg) {
         var c = Object.assign({}, DEFAULT_CONFIG, cfg || {});
         cfgHotkey.value = c.hotkey || "Alt+Space";
         cfgAutoStart.checked = Boolean(c.auto_start);
         cfgAutoPaste.checked = Boolean(c.auto_paste);
         cfgOnlineEnabled.checked = Boolean(c.online_enabled);
+        cfgOnlineProvider.value = c.online_provider || "builtin_free";
+        cfgApiKey.value = c.online_api_key || "";
+        cfgApiBaseUrl.value = c.online_api_base_url || "";
+        cfgApiModel.value = c.online_api_model || "";
+        cfgToggleKeyBtn.textContent = "顯示";
+        cfgApiKey.type = "password";
         cfgSortByFrequency.checked = Boolean(
           c.sort_by_frequency !== undefined ? c.sort_by_frequency : true
         );
@@ -1040,6 +1381,30 @@
           }
         }
         cfgIdleUnload.value = hasOption ? idleVal : "180";
+        clearTestStatus();
+        syncApiFieldsVisibility();
+      }
+
+      function collectSettingsFormConfig(hotkeyOverride) {
+        var hotkeyVal = hotkeyOverride !== undefined
+          ? hotkeyOverride
+          : (isRecordingHotkey ? hotkeyBeforeRecord : cfgHotkey.value.trim());
+        var idleVal = parseInt(cfgIdleUnload.value, 10);
+        if (isNaN(idleVal)) {
+          idleVal = 180;
+        }
+        return {
+          hotkey: hotkeyVal || "Alt+Space",
+          auto_start: Boolean(cfgAutoStart.checked),
+          auto_paste: Boolean(cfgAutoPaste.checked),
+          online_enabled: Boolean(cfgOnlineEnabled.checked),
+          sort_by_frequency: Boolean(cfgSortByFrequency.checked),
+          idle_unload_secs: idleVal,
+          online_provider: cfgOnlineProvider.value || "builtin_free",
+          online_api_key: cfgApiKey.value.trim(),
+          online_api_base_url: cfgApiBaseUrl.value.trim(),
+          online_api_model: cfgApiModel.value.trim()
+        };
       }
 
       function clearCfgFeedback() {
@@ -1104,7 +1469,15 @@
       }
 
       function isSpecificPos(pos) {
-        return Boolean(pos && pos !== "詞典" && pos !== "線上翻譯");
+        return Boolean(
+          pos &&
+            pos !== "詞典" &&
+            pos !== "線上翻譯" &&
+            pos !== "DeepL" &&
+            pos !== "Google API" &&
+            pos !== "MyMemory" &&
+            pos !== "AI 翻譯"
+        );
       }
 
       function freqKindPriority(kind) {
@@ -1594,23 +1967,71 @@
         setView("search", false);
       });
 
+      cfgOnlineEnabled.addEventListener("change", function () {
+        clearTestStatus();
+        syncApiFieldsVisibility();
+      });
+
+      cfgOnlineProvider.addEventListener("change", function () {
+        clearTestStatus();
+        if (cfgOnlineProvider.value === "openai_compat" && !cfgApiBaseUrl.value.trim()) {
+          cfgApiBaseUrl.value = "https://api.openai.com/v1";
+          cfgApiModel.value = cfgApiModel.value.trim() || "gpt-4o-mini";
+        }
+        syncApiFieldsVisibility();
+      });
+
+      cfgPresetsRow.addEventListener("click", function (e) {
+        var btn = e.target.closest(".preset-btn");
+        if (!btn) return;
+        cfgApiBaseUrl.value = btn.getAttribute("data-base") || "";
+        cfgApiModel.value = btn.getAttribute("data-model") || "";
+        clearTestStatus();
+        syncPresetButtonsActive();
+      });
+
+      cfgApiBaseUrl.addEventListener("input", function () {
+        clearTestStatus();
+        syncPresetButtonsActive();
+      });
+
+      cfgApiModel.addEventListener("input", function () {
+        clearTestStatus();
+        syncPresetButtonsActive();
+      });
+
+      cfgApiKey.addEventListener("input", function () {
+        clearTestStatus();
+      });
+
+      cfgToggleKeyBtn.addEventListener("click", function () {
+        if (cfgApiKey.type === "password") {
+          cfgApiKey.type = "text";
+          cfgToggleKeyBtn.textContent = "隱藏";
+        } else {
+          cfgApiKey.type = "password";
+          cfgToggleKeyBtn.textContent = "顯示";
+        }
+      });
+
+      cfgTestApiBtn.addEventListener("click", function () {
+        cfgTestApiBtn.disabled = true;
+        cfgTestStatus.className = "api-test-status pending";
+        cfgTestStatus.textContent = "正在測試連線（查詢 apple）...";
+        cfgTestStatus.title = "";
+        postIpc({
+          type: "test_online_provider",
+          config: collectSettingsFormConfig()
+        });
+      });
+
       cfgSaveBtn.addEventListener("click", function () {
         var hotkeyVal = isRecordingHotkey ? hotkeyBeforeRecord : cfgHotkey.value.trim();
         if (!hotkeyVal) {
           showCfgFeedback("請設定有效的快捷鍵", "err");
           return;
         }
-        var nextCfg = {
-          hotkey: hotkeyVal,
-          auto_start: Boolean(cfgAutoStart.checked),
-          auto_paste: Boolean(cfgAutoPaste.checked),
-          online_enabled: Boolean(cfgOnlineEnabled.checked),
-          sort_by_frequency: Boolean(cfgSortByFrequency.checked),
-          idle_unload_secs: parseInt(cfgIdleUnload.value, 10)
-        };
-        if (isNaN(nextCfg.idle_unload_secs)) {
-          nextCfg.idle_unload_secs = 180;
-        }
+        var nextCfg = collectSettingsFormConfig(hotkeyVal);
         cfgSaveBtn.disabled = true;
         showCfgFeedback("儲存中...", "");
         postIpc({ type: "save_config", config: nextCfg });
@@ -1764,6 +2185,15 @@
           showCfgFeedback(data.error || "儲存設定失敗", "err");
         }
         scheduleResize();
+      };
+
+      window.__onProviderTestResult = function (payload) {
+        var data = payload || {};
+        cfgTestApiBtn.disabled = false;
+        var msg = data.message || (data.ok ? "連線成功" : "連線失敗");
+        cfgTestStatus.className = "api-test-status " + (data.ok ? "ok" : "err");
+        cfgTestStatus.textContent = msg;
+        cfgTestStatus.title = msg;
       };
 
       // Initial render

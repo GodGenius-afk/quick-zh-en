@@ -5,12 +5,16 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 use windows_sys::Win32::Foundation::GetLastError;
+use std::time::Instant;
+
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+
+use crate::config::{Config, OnlineProvider};
 
 use super::cedict::{detect_direction, Candidate, TranslationDirection};
 use super::freq::{freq_label, ZhFreqTable};
@@ -22,8 +26,10 @@ const MAX_GOOGLE_COLLECT_BEFORE_SORT: usize = 128;
 const PRIMARY_EN_TO_ZH_MIN_SCORE: u8 = 70;
 const VIA_BACK_MIN_ZH_FREQ: u8 = 28;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
 const CONNECT_TIMEOUT_MS: i32 = 2000;
 const SEND_RECV_TIMEOUT_MS: i32 = 4000;
+const OPENAI_SEND_RECV_TIMEOUT_MS: i32 = 8000;
 const CN_SCORE_TIMEOUT_MS: i32 = 2500;
 
 struct WinHttpHandle(*mut c_void);
@@ -93,12 +99,150 @@ impl OnlineCache {
         self.order.push_back(key.clone());
         self.map.insert(key, value);
     }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 static CACHE: OnceLock<Mutex<OnlineCache>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<OnlineCache> {
     CACHE.get_or_init(|| Mutex::new(OnlineCache::new(MAX_CACHE_ENTRIES)))
+}
+
+/// Clears all cached online translation responses (for example, when provider settings change).
+pub fn clear_cache() {
+    if let Ok(mut guard) = cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Runtime settings controlling which online translation provider is queried.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct OnlineConfig {
+    pub provider: OnlineProvider,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+impl From<&Config> for OnlineConfig {
+    fn from(cfg: &Config) -> Self {
+        Self {
+            provider: cfg.online_provider,
+            api_key: cfg.online_api_key.trim().to_string(),
+            base_url: cfg.online_api_base_url.trim().to_string(),
+            model: cfg.online_api_model.trim().to_string(),
+        }
+    }
+}
+
+/// Result returned by `test_provider_connection`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderTestResult {
+    pub provider_label: String,
+    pub sample_query: String,
+    pub sample_translation: String,
+    pub latency_ms: u64,
+}
+
+/// Parsed HTTP or HTTPS base URL used by WinHTTP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub is_https: bool,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+}
+
+impl ParsedUrl {
+    pub fn is_localhost(&self) -> bool {
+        let lower = self.host.to_ascii_lowercase();
+        matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+    }
+}
+
+/// Parses an `http://` or `https://` URL (with optional port and base path) into a `ParsedUrl`.
+/// Strips any trailing `/` from `base_path` (returning `""` when the path is empty or `/`).
+pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("API Base URL 不可為空".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("API Base URL 不可包含空白字元".to_string());
+    }
+
+    let (is_https, rest) = if let Some(after) = trimmed.strip_prefix("https://") {
+        (true, after)
+    } else if let Some(after) = trimmed.strip_prefix("http://") {
+        (false, after)
+    } else {
+        return Err("API Base URL 必須以 https:// 或 http:// 開頭".to_string());
+    };
+
+    if rest.is_empty() {
+        return Err("API Base URL 缺少主機名稱".to_string());
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err("API Base URL 不可包含 ? 或 # 參數".to_string());
+    }
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("API Base URL 主機格式無效".to_string());
+    }
+
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err("IPv6 主機格式缺少 ]".to_string());
+        };
+        let host_part = &authority[1..end_bracket];
+        if host_part.is_empty() {
+            return Err("IPv6 主機名稱不可為空".to_string());
+        }
+        let after = &authority[end_bracket + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "API Base URL 連接埠無效".to_string())?
+        } else {
+            return Err("API Base URL 主機格式無效".to_string());
+        };
+        (host_part.to_string(), port)
+    } else if let Some(colon) = authority.rfind(':') {
+        let host_part = &authority[..colon];
+        let port_str = &authority[colon + 1..];
+        if host_part.is_empty() || host_part.contains(':') {
+            return Err("API Base URL 主機格式無效".to_string());
+        }
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "API Base URL 連接埠無效".to_string())?;
+        (host_part.to_string(), port)
+    } else {
+        (authority.to_string(), default_port)
+    };
+
+    let base_path = raw_path.trim_end_matches('/').to_string();
+    Ok(ParsedUrl {
+        is_https,
+        host,
+        port,
+        base_path,
+    })
 }
 
 /// Encodes a UTF-8 string into URL percent-encoded form (RFC 3986 unreserved kept verbatim).
@@ -119,18 +263,28 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
-/// Translates `query` bidirectionally using the bounded cache, Google Translate primary endpoint,
-/// and MyMemory fallback endpoint. Never panics on network failures.
+/// Translates `query` bidirectionally using the bounded cache and default `OnlineConfig`.
+/// Never panics on network failures.
 #[allow(dead_code)]
 pub fn translate(query: &str) -> Result<Vec<Candidate>, String> {
     translate_with_simp_lookup(query, None, None)
 }
 
-/// Translates `query` bidirectionally, optionally using a Traditional-to-Simplified lookup
-/// and `ZhFreqTable` sanity gate to align Google `tl=zh-CN` `dt=bd` sense scores onto
-/// `tl=zh-TW` Traditional candidates without borrowing high scores onto rare collided words.
+/// Translates `query` bidirectionally using the default free provider, optionally using a
+/// Traditional-to-Simplified lookup and `ZhFreqTable` sanity gate to align sense scores.
+#[allow(dead_code)]
 pub fn translate_with_simp_lookup(
     query: &str,
+    trad_to_simp: Option<&(dyn Fn(&str) -> Option<String> + Sync)>,
+    zh_freq: Option<&ZhFreqTable>,
+) -> Result<Vec<Candidate>, String> {
+    translate_with_config(query, &OnlineConfig::default(), trad_to_simp, zh_freq)
+}
+
+/// Translates `query` bidirectionally using the supplied `OnlineConfig` provider and cache.
+pub fn translate_with_config(
+    query: &str,
+    cfg: &OnlineConfig,
     trad_to_simp: Option<&(dyn Fn(&str) -> Option<String> + Sync)>,
     zh_freq: Option<&ZhFreqTable>,
 ) -> Result<Vec<Candidate>, String> {
@@ -140,18 +294,103 @@ pub fn translate_with_simp_lookup(
     }
 
     let direction = detect_direction(q);
-    let (sl, tl, cache_key) = match direction {
-        TranslationDirection::ZhToEn => ("zh-TW", "en", format!("zh2en:{q}")),
-        TranslationDirection::EnToZh => {
-            ("en", "zh-TW", format!("en2zh:{}", q.to_ascii_lowercase()))
-        }
-    };
+    let cache_key = build_cache_key(cfg, direction, q);
 
     if let Ok(mut guard) = cache().lock() {
         if let Some(cached) = guard.get(&cache_key) {
             return Ok(cached);
         }
     }
+
+    let candidates = translate_uncached(q, direction, cfg, trad_to_simp, zh_freq)?;
+    if !candidates.is_empty() {
+        store_in_cache(&cache_key, &candidates);
+    }
+    Ok(candidates)
+}
+
+/// Tests live connectivity and response parsing for the supplied `OnlineConfig` by translating
+/// `"apple"` directly (bypassing the cache). Never exposes raw API keys in errors.
+pub fn test_provider_connection(cfg: &OnlineConfig) -> Result<ProviderTestResult, String> {
+    let sample_query = "apple";
+    let start = Instant::now();
+    let candidates =
+        translate_uncached(sample_query, TranslationDirection::EnToZh, cfg, None, None)?;
+    let first = candidates
+        .first()
+        .map(|c| c.text.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "API 回傳成功但未包含有效翻譯文字".to_string())?;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    Ok(ProviderTestResult {
+        provider_label: provider_display_name(cfg.provider).to_string(),
+        sample_query: sample_query.to_string(),
+        sample_translation: first.to_string(),
+        latency_ms: elapsed_ms,
+    })
+}
+
+fn provider_display_name(provider: OnlineProvider) -> &'static str {
+    match provider {
+        OnlineProvider::BuiltinFree => "免費公共端點（實驗性）",
+        OnlineProvider::Mymemory => "MyMemory 公開 API",
+        OnlineProvider::Deepl => "DeepL 官方 API",
+        OnlineProvider::GoogleCloud => "Google Cloud 官方 API",
+        OnlineProvider::OpenaiCompat => "OpenAI 相容 API",
+    }
+}
+
+fn build_cache_key(cfg: &OnlineConfig, direction: TranslationDirection, q: &str) -> String {
+    let prefix = provider_cache_prefix(cfg);
+    match direction {
+        TranslationDirection::ZhToEn => format!("{prefix}:zh2en:{q}"),
+        TranslationDirection::EnToZh => format!("{prefix}:en2zh:{}", q.to_ascii_lowercase()),
+    }
+}
+
+fn provider_cache_prefix(cfg: &OnlineConfig) -> String {
+    let tag = match cfg.provider {
+        OnlineProvider::BuiltinFree => "builtin",
+        OnlineProvider::Mymemory => "mymemory",
+        OnlineProvider::Deepl => "deepl",
+        OnlineProvider::GoogleCloud => "google_cloud",
+        OnlineProvider::OpenaiCompat => "openai_compat",
+    };
+    let has_key = u8::from(!cfg.api_key.trim().is_empty());
+    let base = cfg.base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let model = cfg.model.trim().to_ascii_lowercase();
+    format!("{tag}:{has_key}:{base}:{model}")
+}
+
+fn translate_uncached(
+    q: &str,
+    direction: TranslationDirection,
+    cfg: &OnlineConfig,
+    trad_to_simp: Option<&(dyn Fn(&str) -> Option<String> + Sync)>,
+    zh_freq: Option<&ZhFreqTable>,
+) -> Result<Vec<Candidate>, String> {
+    match cfg.provider {
+        OnlineProvider::BuiltinFree => {
+            translate_builtin_free(q, direction, trad_to_simp, zh_freq)
+        }
+        OnlineProvider::Mymemory => translate_mymemory_only(q, direction, cfg),
+        OnlineProvider::Deepl => translate_deepl(q, direction, cfg),
+        OnlineProvider::GoogleCloud => translate_google_cloud(q, direction, cfg),
+        OnlineProvider::OpenaiCompat => translate_openai_compat(q, direction, cfg),
+    }
+}
+
+fn translate_builtin_free(
+    q: &str,
+    direction: TranslationDirection,
+    trad_to_simp: Option<&(dyn Fn(&str) -> Option<String> + Sync)>,
+    zh_freq: Option<&ZhFreqTable>,
+) -> Result<Vec<Candidate>, String> {
+    let (sl, tl) = match direction {
+        TranslationDirection::ZhToEn => ("zh-TW", "en"),
+        TranslationDirection::EnToZh => ("en", "zh-TW"),
+    };
 
     let encoded = percent_encode(q);
     let google_path = format!(
@@ -193,10 +432,7 @@ pub fn translate_with_simp_lookup(
             trad_to_simp,
             zh_freq,
         ) {
-            Ok(candidates) if !candidates.is_empty() => {
-                store_in_cache(&cache_key, &candidates);
-                return Ok(candidates);
-            }
+            Ok(candidates) if !candidates.is_empty() => return Ok(candidates),
             Ok(_) => "Google Translate returned no candidates".to_string(),
             Err(e) => e,
         },
@@ -207,10 +443,7 @@ pub fn translate_with_simp_lookup(
     let mymemory_path = format!("/get?q={encoded}&langpair={langpair}");
     match winhttp_https_get("api.mymemory.translated.net", &mymemory_path) {
         Ok(body) => match parse_mymemory_response(&body, q) {
-            Ok(candidates) if !candidates.is_empty() => {
-                store_in_cache(&cache_key, &candidates);
-                Ok(candidates)
-            }
+            Ok(candidates) if !candidates.is_empty() => Ok(candidates),
             Ok(_) => Err(format!(
                 "Google error: {google_err}; MyMemory returned no candidates"
             )),
@@ -218,6 +451,404 @@ pub fn translate_with_simp_lookup(
         },
         Err(mm_err) => Err(format!("Google error: {google_err}; MyMemory error: {mm_err}")),
     }
+}
+
+fn translate_mymemory_only(
+    q: &str,
+    direction: TranslationDirection,
+    cfg: &OnlineConfig,
+) -> Result<Vec<Candidate>, String> {
+    let (sl, tl) = match direction {
+        TranslationDirection::ZhToEn => ("zh-TW", "en"),
+        TranslationDirection::EnToZh => ("en", "zh-TW"),
+    };
+    let encoded = percent_encode(q);
+    let langpair = percent_encode(&format!("{sl}|{tl}"));
+    let mut path = format!("/get?q={encoded}&langpair={langpair}");
+    let email = cfg.api_key.trim();
+    if !email.is_empty() {
+        path.push_str("&de=");
+        path.push_str(&percent_encode(email));
+    }
+
+    let url = if cfg.base_url.trim().is_empty() {
+        parse_http_url("https://api.mymemory.translated.net")?
+    } else {
+        parse_http_url(&cfg.base_url)?
+    };
+    let full_path = format!("{}{}", url.base_path, path);
+    let body = winhttp_request(
+        "GET",
+        &url,
+        &full_path,
+        &[],
+        None,
+        CONNECT_TIMEOUT_MS,
+        SEND_RECV_TIMEOUT_MS,
+    )?;
+    let mut candidates = parse_mymemory_response(&body, q)?;
+    for c in &mut candidates {
+        c.pos = Some("MyMemory".to_string());
+    }
+    Ok(candidates)
+}
+
+fn deepl_endpoint_url(api_key: &str, base_url: &str) -> Result<ParsedUrl, String> {
+    let trimmed_base = base_url.trim();
+    if !trimmed_base.is_empty() {
+        return parse_http_url(trimmed_base);
+    }
+    if api_key.trim().ends_with(":fx") {
+        parse_http_url("https://api-free.deepl.com")
+    } else {
+        parse_http_url("https://api.deepl.com")
+    }
+}
+
+fn translate_deepl(
+    q: &str,
+    direction: TranslationDirection,
+    cfg: &OnlineConfig,
+) -> Result<Vec<Candidate>, String> {
+    let api_key = cfg.api_key.trim();
+    if api_key.is_empty() {
+        return Err("請先填入 DeepL API Key".to_string());
+    }
+    let url = deepl_endpoint_url(api_key, &cfg.base_url)?;
+    let (source_lang, target_lang) = match direction {
+        TranslationDirection::ZhToEn => ("ZH", "EN-US"),
+        TranslationDirection::EnToZh => ("EN", "ZH-HANT"),
+    };
+    let payload = serde_json::json!({
+        "text": [q],
+        "source_lang": source_lang,
+        "target_lang": target_lang,
+    });
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize DeepL request: {e}"))?;
+    let auth_header = format!("DeepL-Auth-Key {api_key}");
+    let full_path = format!("{}/v2/translate", url.base_path);
+    let headers = [
+        ("Authorization", auth_header.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let resp = winhttp_request(
+        "POST",
+        &url,
+        &full_path,
+        &headers,
+        Some(&body_bytes),
+        CONNECT_TIMEOUT_MS,
+        SEND_RECV_TIMEOUT_MS,
+    )?;
+    parse_deepl_response(&resp, q)
+}
+
+/// Parses DeepL `/v2/translate` JSON response.
+pub fn parse_deepl_response(json_str: &str, query: &str) -> Result<Vec<Candidate>, String> {
+    let root: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid DeepL JSON: {e}"))?;
+    let Some(translations) = root.get("translations").and_then(Value::as_array) else {
+        return Err("DeepL response missing translations array".to_string());
+    };
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for item in translations {
+        let Some(text) = item.get("text").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if text.is_empty() || !seen.insert(text.to_lowercase()) {
+            continue;
+        }
+        results.push(Candidate {
+            text: text.to_string(),
+            source_text: query.to_string(),
+            pos: Some("DeepL".to_string()),
+            source: "online",
+            note: Some("DeepL API".to_string()),
+            freq_score: None,
+            freq_label: None,
+            freq_kind: None,
+            match_tier: 0,
+        });
+    }
+    if results.is_empty() {
+        return Err("DeepL returned no usable translations".to_string());
+    }
+    Ok(results)
+}
+
+fn translate_google_cloud(
+    q: &str,
+    direction: TranslationDirection,
+    cfg: &OnlineConfig,
+) -> Result<Vec<Candidate>, String> {
+    let api_key = cfg.api_key.trim();
+    if api_key.is_empty() {
+        return Err("請先填入 Google Cloud API Key".to_string());
+    }
+    let url = if cfg.base_url.trim().is_empty() {
+        parse_http_url("https://translation.googleapis.com")?
+    } else {
+        parse_http_url(&cfg.base_url)?
+    };
+    let (source, target) = match direction {
+        TranslationDirection::ZhToEn => ("zh-TW", "en"),
+        TranslationDirection::EnToZh => ("en", "zh-TW"),
+    };
+    let payload = serde_json::json!({
+        "q": q,
+        "source": source,
+        "target": target,
+        "format": "text",
+    });
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize Google Cloud request: {e}"))?;
+    let full_path = format!("{}/language/translate/v2?key={}", url.base_path, percent_encode(api_key));
+    let headers = [("Content-Type", "application/json")];
+    let resp = winhttp_request(
+        "POST",
+        &url,
+        &full_path,
+        &headers,
+        Some(&body_bytes),
+        CONNECT_TIMEOUT_MS,
+        SEND_RECV_TIMEOUT_MS,
+    )?;
+    parse_google_cloud_response(&resp, q)
+}
+
+/// Parses Google Cloud Translation v2 JSON response.
+pub fn parse_google_cloud_response(json_str: &str, query: &str) -> Result<Vec<Candidate>, String> {
+    let root: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid Google Cloud JSON: {e}"))?;
+    let Some(translations) = root
+        .get("data")
+        .and_then(|d| d.get("translations"))
+        .and_then(Value::as_array)
+    else {
+        return Err("Google Cloud response missing data.translations".to_string());
+    };
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for item in translations {
+        let Some(text) = item
+            .get("translatedText")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        else {
+            continue;
+        };
+        if text.is_empty() || !seen.insert(text.to_lowercase()) {
+            continue;
+        }
+        results.push(Candidate {
+            text: text.to_string(),
+            source_text: query.to_string(),
+            pos: Some("Google API".to_string()),
+            source: "online",
+            note: Some("Google Cloud v2".to_string()),
+            freq_score: None,
+            freq_label: None,
+            freq_kind: None,
+            match_tier: 0,
+        });
+    }
+    if results.is_empty() {
+        return Err("Google Cloud returned no usable translations".to_string());
+    }
+    Ok(results)
+}
+
+fn translate_openai_compat(
+    q: &str,
+    direction: TranslationDirection,
+    cfg: &OnlineConfig,
+) -> Result<Vec<Candidate>, String> {
+    let base_raw = if cfg.base_url.trim().is_empty() {
+        "https://api.openai.com/v1"
+    } else {
+        cfg.base_url.trim()
+    };
+    let url = parse_http_url(base_raw)?;
+    let api_key = cfg.api_key.trim();
+    if api_key.is_empty() && !url.is_localhost() {
+        return Err("請先填入 API Key（本機 Ollama 可留空）".to_string());
+    }
+
+    let model = if cfg.model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        cfg.model.trim()
+    };
+
+    let system_prompt = match direction {
+        TranslationDirection::EnToZh => {
+            "You are a precise English-to-Traditional-Chinese (Taiwan usage) translator. \
+             Output ONLY a JSON array of 1 to 4 concise translations (most common meaning first). \
+             No explanations, no markdown, no extra text."
+        }
+        TranslationDirection::ZhToEn => {
+            "You are a precise Traditional-Chinese-to-English translator. \
+             Output ONLY a JSON array of 1 to 4 natural English translations (most idiomatic first). \
+             No explanations, no markdown, no extra text."
+        }
+    };
+
+    let payload = serde_json::json!({
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 256,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": q }
+        ]
+    });
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed to serialize OpenAI request: {e}"))?;
+
+    let full_path = format!("{}/chat/completions", url.base_path);
+    let auth_header = if api_key.is_empty() {
+        None
+    } else {
+        Some(format!("Bearer {api_key}"))
+    };
+    let mut header_vec: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    if let Some(ref auth) = auth_header {
+        header_vec.push(("Authorization", auth.as_str()));
+    }
+
+    let resp = winhttp_request(
+        "POST",
+        &url,
+        &full_path,
+        &header_vec,
+        Some(&body_bytes),
+        CONNECT_TIMEOUT_MS,
+        OPENAI_SEND_RECV_TIMEOUT_MS,
+    )?;
+    parse_openai_compat_response(&resp, q, model)
+}
+
+fn strip_markdown_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after_open) = trimmed.strip_prefix("```") {
+        let content = match after_open.find('\n') {
+            Some(idx) => &after_open[idx + 1..],
+            None => after_open,
+        };
+        return content.trim().strip_suffix("```").unwrap_or(content).trim();
+    }
+    trimmed
+}
+
+fn strip_list_prefix(line: &str) -> &str {
+    let s = line.trim();
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        return rest.trim();
+    }
+    let digit_end = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(0);
+    if digit_end > 0 {
+        let after_digits = &s[digit_end..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+            .or_else(|| after_digits.strip_prefix("、"))
+        {
+            return rest.trim();
+        }
+    }
+    s
+}
+
+/// Parses an OpenAI-compatible `/chat/completions` JSON response into `Candidate` items.
+pub fn parse_openai_compat_response(
+    json_str: &str,
+    query: &str,
+    model_note: &str,
+) -> Result<Vec<Candidate>, String> {
+    let root: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid OpenAI JSON: {e}"))?;
+    let content = root
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "OpenAI response missing choices[0].message.content".to_string())?;
+
+    let cleaned = strip_markdown_fences(content);
+    let mut raw_items: Vec<String> = Vec::new();
+
+    if let Ok(arr) = serde_json::from_str::<Vec<String>>(cleaned) {
+        raw_items = arr;
+    } else if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
+        if let Some(arr) = val
+            .get("translations")
+            .and_then(Value::as_array)
+            .or_else(|| val.as_array())
+        {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    raw_items.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    if raw_items.is_empty() {
+        for line in cleaned.lines() {
+            let item = strip_list_prefix(line)
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim();
+            if !item.is_empty() {
+                raw_items.push(item.to_string());
+            }
+        }
+    }
+
+    let note_label = if model_note.trim().is_empty() {
+        "OpenAI 相容 API".to_string()
+    } else {
+        model_note.trim().to_string()
+    };
+
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw_items {
+        let text = item.trim();
+        if text.is_empty() || !seen.insert(text.to_lowercase()) {
+            continue;
+        }
+        results.push(Candidate {
+            text: text.to_string(),
+            source_text: query.to_string(),
+            pos: Some("AI 翻譯".to_string()),
+            source: "online",
+            note: Some(note_label.clone()),
+            freq_score: None,
+            freq_label: None,
+            freq_kind: None,
+            match_tier: 0,
+        });
+        if results.len() >= 6 {
+            break;
+        }
+    }
+
+    if results.is_empty() {
+        return Err("AI 翻譯未回傳可用結果".to_string());
+    }
+    Ok(results)
 }
 
 fn store_in_cache(cache_key: &str, candidates: &[Candidate]) {
@@ -245,88 +876,29 @@ fn winhttp_https_get_with_timeout(
     connect_timeout_ms: i32,
     send_recv_timeout_ms: i32,
 ) -> Result<String, String> {
-    let agent = to_wide_null("QuickZhEn/0.1");
-    let host_w = to_wide_null(host);
-    let verb_w = to_wide_null("GET");
-    let path_w = to_wide_null(path_and_query);
-
-    let session = WinHttpHandle::from_raw(unsafe {
-        WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        )
-    })
-    .ok_or_else(|| last_win_err("WinHttpOpen failed"))?;
-
-    let timeouts_ok = unsafe {
-        WinHttpSetTimeouts(
-            session.as_ptr(),
-            connect_timeout_ms,
-            connect_timeout_ms,
-            send_recv_timeout_ms,
-            send_recv_timeout_ms,
-        )
+    let url = ParsedUrl {
+        is_https: true,
+        host: host.to_string(),
+        port: 443,
+        base_path: String::new(),
     };
-    if timeouts_ok == 0 {
-        return Err(last_win_err("WinHttpSetTimeouts failed"));
-    }
+    winhttp_request(
+        "GET",
+        &url,
+        path_and_query,
+        &[],
+        None,
+        connect_timeout_ms,
+        send_recv_timeout_ms,
+    )
+}
 
-    let connect = WinHttpHandle::from_raw(unsafe {
-        WinHttpConnect(
-            session.as_ptr(),
-            host_w.as_ptr(),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        )
-    })
-    .ok_or_else(|| last_win_err("WinHttpConnect failed"))?;
-
-    let request = WinHttpHandle::from_raw(unsafe {
-        WinHttpOpenRequest(
-            connect.as_ptr(),
-            verb_w.as_ptr(),
-            path_w.as_ptr(),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    })
-    .ok_or_else(|| last_win_err("WinHttpOpenRequest failed"))?;
-
-    let sent = unsafe { WinHttpSendRequest(request.as_ptr(), null(), 0, null(), 0, 0, 0) };
-    if sent == 0 {
-        return Err(last_win_err("WinHttpSendRequest failed"));
-    }
-
-    let received = unsafe { WinHttpReceiveResponse(request.as_ptr(), null_mut()) };
-    if received == 0 {
-        return Err(last_win_err("WinHttpReceiveResponse failed"));
-    }
-
-    let mut status_code: u32 = 0;
-    let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
-    let header_ok = unsafe {
-        WinHttpQueryHeaders(
-            request.as_ptr(),
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut status_code as *mut u32).cast::<c_void>(),
-            &mut status_size,
-            null_mut(),
-        )
-    };
-    if header_ok == 0 {
-        return Err(last_win_err("WinHttpQueryHeaders failed"));
-    }
-    if status_code != 200 {
-        return Err(format!("HTTP status {status_code} from {host}"));
-    }
-
-    let mut body = Vec::with_capacity(4096);
+fn read_response_body(
+    request: &WinHttpHandle,
+    host: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut body = Vec::with_capacity(4096.min(max_bytes));
     loop {
         let mut available: u32 = 0;
         let avail_ok = unsafe { WinHttpQueryDataAvailable(request.as_ptr(), &mut available) };
@@ -336,8 +908,8 @@ fn winhttp_https_get_with_timeout(
         if available == 0 {
             break;
         }
-        if body.len().saturating_add(available as usize) > MAX_RESPONSE_BYTES {
-            return Err(format!("Response from {host} exceeded {MAX_RESPONSE_BYTES} bytes"));
+        if body.len().saturating_add(available as usize) > max_bytes {
+            return Err(format!("Response from {host} exceeded {max_bytes} bytes"));
         }
 
         let mut remaining = available;
@@ -365,8 +937,162 @@ fn winhttp_https_get_with_timeout(
             remaining = remaining.saturating_sub(read);
         }
     }
+    Ok(body)
+}
 
-    String::from_utf8(body).map_err(|e| format!("Invalid UTF-8 from {host}: {e}"))
+fn format_http_error(host: &str, status_code: u32, raw_body: &[u8]) -> String {
+    if !raw_body.is_empty() {
+        if let Ok(val) = serde_json::from_slice::<Value>(raw_body) {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(Value::as_str)
+                .or_else(|| val.get("message").and_then(Value::as_str))
+                .or_else(|| val.get("error_description").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(m) = msg {
+                let snippet: String = m.chars().take(160).collect();
+                return format!("HTTP status {status_code} from {host}: {snippet}");
+            }
+        }
+    }
+    format!("HTTP status {status_code} from {host}")
+}
+
+fn winhttp_request(
+    method: &str,
+    url: &ParsedUrl,
+    path_and_query: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    connect_timeout_ms: i32,
+    send_recv_timeout_ms: i32,
+) -> Result<String, String> {
+    let agent = to_wide_null("QuickZhEn/0.1");
+    let host_w = to_wide_null(&url.host);
+    let verb_w = to_wide_null(method);
+    let path_str = if path_and_query.is_empty() {
+        "/"
+    } else {
+        path_and_query
+    };
+    let path_w = to_wide_null(path_str);
+
+    let access_type = if url.is_localhost() {
+        WINHTTP_ACCESS_TYPE_NO_PROXY
+    } else {
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+    };
+
+    let session = WinHttpHandle::from_raw(unsafe {
+        WinHttpOpen(agent.as_ptr(), access_type, null(), null(), 0)
+    })
+    .ok_or_else(|| last_win_err("WinHttpOpen failed"))?;
+
+    let timeouts_ok = unsafe {
+        WinHttpSetTimeouts(
+            session.as_ptr(),
+            connect_timeout_ms,
+            connect_timeout_ms,
+            send_recv_timeout_ms,
+            send_recv_timeout_ms,
+        )
+    };
+    if timeouts_ok == 0 {
+        return Err(last_win_err("WinHttpSetTimeouts failed"));
+    }
+
+    let connect = WinHttpHandle::from_raw(unsafe {
+        WinHttpConnect(session.as_ptr(), host_w.as_ptr(), url.port, 0)
+    })
+    .ok_or_else(|| last_win_err("WinHttpConnect failed"))?;
+
+    let flags = if url.is_https { WINHTTP_FLAG_SECURE } else { 0 };
+    let request = WinHttpHandle::from_raw(unsafe {
+        WinHttpOpenRequest(
+            connect.as_ptr(),
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            flags,
+        )
+    })
+    .ok_or_else(|| last_win_err("WinHttpOpenRequest failed"))?;
+
+    let (headers_w, headers_len) = if headers.is_empty() {
+        (Vec::new(), 0u32)
+    } else {
+        let mut joined = String::new();
+        for (i, (k, v)) in headers.iter().enumerate() {
+            if i > 0 {
+                joined.push_str("\r\n");
+            }
+            joined.push_str(k);
+            joined.push_str(": ");
+            joined.push_str(v);
+        }
+        let w = to_wide_null(&joined);
+        let len = w.len().saturating_sub(1) as u32;
+        (w, len)
+    };
+    let headers_ptr = if headers_len == 0 {
+        null()
+    } else {
+        headers_w.as_ptr()
+    };
+
+    let (body_ptr, body_len) = match body {
+        Some(bytes) if !bytes.is_empty() => (bytes.as_ptr().cast::<c_void>(), bytes.len() as u32),
+        _ => (null(), 0u32),
+    };
+
+    let sent = unsafe {
+        WinHttpSendRequest(
+            request.as_ptr(),
+            headers_ptr,
+            headers_len,
+            body_ptr,
+            body_len,
+            body_len,
+            0,
+        )
+    };
+    if sent == 0 {
+        return Err(last_win_err("WinHttpSendRequest failed"));
+    }
+
+    let received = unsafe { WinHttpReceiveResponse(request.as_ptr(), null_mut()) };
+    if received == 0 {
+        return Err(last_win_err("WinHttpReceiveResponse failed"));
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+    let header_ok = unsafe {
+        WinHttpQueryHeaders(
+            request.as_ptr(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast::<c_void>(),
+            &mut status_size,
+            null_mut(),
+        )
+    };
+    if header_ok == 0 {
+        return Err(last_win_err("WinHttpQueryHeaders failed"));
+    }
+    if status_code != 200 {
+        let err_body = read_response_body(&request, &url.host, MAX_ERROR_BODY_BYTES)
+            .unwrap_or_default();
+        return Err(format_http_error(&url.host, status_code, &err_body));
+    }
+
+    let resp_bytes = read_response_body(&request, &url.host, MAX_RESPONSE_BYTES)?;
+    String::from_utf8(resp_bytes)
+        .map_err(|e| format!("Invalid UTF-8 from {}: {e}", url.host))
 }
 
 /// Maps Google Translate `dt=bd` sense weight (`parts[3]`, typically `1e-7..=1.0`)
@@ -1409,5 +2135,241 @@ mod tests {
         assert!(c.get("a").is_some());
         assert!(c.get("c").is_some());
         assert!(c.get("d").is_some());
+    }
+
+    #[test]
+    fn parse_http_url_handles_https_http_ports_and_rejects_invalid() {
+        let u1 = parse_http_url("https://api.openai.com/v1/").unwrap();
+        assert!(u1.is_https);
+        assert_eq!(u1.host, "api.openai.com");
+        assert_eq!(u1.port, 443);
+        assert_eq!(u1.base_path, "/v1");
+
+        let u2 = parse_http_url("http://127.0.0.1:11434/v1").unwrap();
+        assert!(!u2.is_https);
+        assert!(u2.is_localhost());
+        assert_eq!(u2.host, "127.0.0.1");
+        assert_eq!(u2.port, 11434);
+        assert_eq!(u2.base_path, "/v1");
+
+        let u3 = parse_http_url("https://generativelanguage.googleapis.com/v1beta/openai/").unwrap();
+        assert!(u3.is_https);
+        assert!(!u3.is_localhost());
+        assert_eq!(u3.port, 443);
+        assert_eq!(u3.base_path, "/v1beta/openai");
+
+        assert!(parse_http_url("").is_err());
+        assert!(parse_http_url("ftp://example.com").is_err());
+        assert!(parse_http_url("https://example.com/v1?x=1").is_err());
+        assert!(parse_http_url("http://").is_err());
+    }
+
+    #[test]
+    fn deepl_endpoint_and_response_parsing() {
+        let free_url = deepl_endpoint_url("abc-123:fx", "").unwrap();
+        assert_eq!(free_url.host, "api-free.deepl.com");
+        assert!(free_url.is_https);
+
+        let pro_url = deepl_endpoint_url("abc-123-pro", "").unwrap();
+        assert_eq!(pro_url.host, "api.deepl.com");
+
+        let custom_url = deepl_endpoint_url("abc:fx", "http://127.0.0.1:9000/custom/").unwrap();
+        assert_eq!(custom_url.host, "127.0.0.1");
+        assert_eq!(custom_url.port, 9000);
+        assert_eq!(custom_url.base_path, "/custom");
+
+        let json = r#"{"translations":[{"detected_source_language":"EN","text":"蘋果"}]}"#;
+        let res = parse_deepl_response(json, "apple").unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].text, "蘋果");
+        assert_eq!(res[0].pos.as_deref(), Some("DeepL"));
+        assert_eq!(res[0].source, "online");
+
+        let missing_key_cfg = OnlineConfig {
+            provider: OnlineProvider::Deepl,
+            ..Default::default()
+        };
+        let err = translate_with_config("apple", &missing_key_cfg, None, None).unwrap_err();
+        assert!(err.contains("DeepL API Key"));
+    }
+
+    #[test]
+    fn google_cloud_response_and_missing_key() {
+        let json = r#"{"data":{"translations":[{"translatedText":"蘋果"}]}}"#;
+        let res = parse_google_cloud_response(json, "apple").unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].text, "蘋果");
+        assert_eq!(res[0].pos.as_deref(), Some("Google API"));
+
+        let missing_key_cfg = OnlineConfig {
+            provider: OnlineProvider::GoogleCloud,
+            ..Default::default()
+        };
+        let err = translate_with_config("apple", &missing_key_cfg, None, None).unwrap_err();
+        assert!(err.contains("Google Cloud API Key"));
+    }
+
+    #[test]
+    fn openai_compat_parses_json_fenced_and_numbered_outputs() {
+        let json_arr = r#"{"choices":[{"message":{"content":"[\"蘋果\",\"蘋果樹\",\"蘋果公司\"]"}}]}"#;
+        let r1 = parse_openai_compat_response(json_arr, "apple", "gpt-4o-mini").unwrap();
+        assert_eq!(r1.len(), 3);
+        assert_eq!(r1[0].text, "蘋果");
+        assert_eq!(r1[1].text, "蘋果樹");
+        assert_eq!(r1[0].pos.as_deref(), Some("AI 翻譯"));
+        assert_eq!(r1[0].note.as_deref(), Some("gpt-4o-mini"));
+
+        let fenced = r#"{"choices":[{"message":{"content":"```json\n[\"效能\", \"效率\"]\n```"}}]}"#;
+        let r2 = parse_openai_compat_response(fenced, "efficiency", "gemini-2.5-flash").unwrap();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].text, "效能");
+        assert_eq!(r2[1].text, "效率");
+
+        let numbered = r#"{"choices":[{"message":{"content":"1. 執行\n2. 奔跑\n- 運作\n* 執行"}}]}"#;
+        let r3 = parse_openai_compat_response(numbered, "run", "").unwrap();
+        assert_eq!(r3.len(), 3);
+        assert_eq!(r3[0].text, "執行");
+        assert_eq!(r3[1].text, "奔跑");
+        assert_eq!(r3[2].text, "運作");
+
+        let remote_no_key = OnlineConfig {
+            provider: OnlineProvider::OpenaiCompat,
+            base_url: "https://api.openai.com/v1".to_string(),
+            ..Default::default()
+        };
+        assert!(translate_with_config("apple", &remote_no_key, None, None).is_err());
+    }
+
+    fn spawn_single_http_mock(
+        status_line: &str,
+        resp_body: &str,
+    ) -> (
+        u16,
+        std::thread::JoinHandle<(String, String)>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status_owned = status_line.to_string();
+        let body_owned = resp_body.to_string();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+
+            loop {
+                let n = match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if buf.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+
+            let (req_headers, req_body) = match header_end {
+                Some(end) => (
+                    String::from_utf8_lossy(&buf[..end]).to_string(),
+                    String::from_utf8_lossy(&buf[end..buf.len().min(end + content_len)]).to_string(),
+                ),
+                None => (String::from_utf8_lossy(&buf).to_string(), String::new()),
+            };
+
+            let http_resp = format!(
+                "{status_owned}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_owned}",
+                body_owned.len()
+            );
+            let _ = stream.write_all(http_resp.as_bytes());
+            let _ = stream.flush();
+            (req_headers, req_body)
+        });
+
+        (port, handle)
+    }
+
+    #[test]
+    fn winhttp_end_to_end_localhost_mock_for_openai_deepl_google_and_error_sanitization() {
+        // 1) OpenAI-compat localhost without API key (Ollama-style)
+        let (port_ai, h_ai) = spawn_single_http_mock(
+            "HTTP/1.1 200 OK",
+            r#"{"choices":[{"message":{"content":"[\"蘋果\",\"蘋果公司\"]"}}]}"#,
+        );
+        let cfg_ai = OnlineConfig {
+            provider: OnlineProvider::OpenaiCompat,
+            api_key: String::new(),
+            base_url: format!("http://127.0.0.1:{port_ai}/v1"),
+            model: "qwen2.5:7b".to_string(),
+        };
+        let test_res = test_provider_connection(&cfg_ai).unwrap();
+        assert_eq!(test_res.sample_query, "apple");
+        assert_eq!(test_res.sample_translation, "蘋果");
+        let (hdr_ai, body_ai) = h_ai.join().unwrap();
+        assert!(hdr_ai.starts_with("POST /v1/chat/completions HTTP/1."));
+        assert!(body_ai.contains("qwen2.5:7b"));
+
+        // 2) DeepL POST with custom Authorization header
+        let (port_dl, h_dl) = spawn_single_http_mock(
+            "HTTP/1.1 200 OK",
+            r#"{"translations":[{"text":"電腦"}]}"#,
+        );
+        let cfg_dl = OnlineConfig {
+            provider: OnlineProvider::Deepl,
+            api_key: "secret-dl-key:fx".to_string(),
+            base_url: format!("http://127.0.0.1:{port_dl}"),
+            model: String::new(),
+        };
+        clear_cache();
+        let res_dl = translate_with_config("computer", &cfg_dl, None, None).unwrap();
+        assert_eq!(res_dl[0].text, "電腦");
+        assert_eq!(res_dl[0].pos.as_deref(), Some("DeepL"));
+        let (hdr_dl, body_dl) = h_dl.join().unwrap();
+        assert!(hdr_dl.starts_with("POST /v2/translate HTTP/1."));
+        assert!(hdr_dl.contains("DeepL-Auth-Key secret-dl-key:fx"));
+        assert!(body_dl.contains("\"ZH-HANT\""));
+
+        // 3) Google Cloud v2 HTTP 401 error never leaks the secret API key
+        let (port_gc, h_gc) = spawn_single_http_mock(
+            "HTTP/1.1 401 Unauthorized",
+            r#"{"error":{"message":"API key not valid. Please pass a valid API key."}}"#,
+        );
+        let secret_gc = "AIzaSySecretKeyNeverLeak12345";
+        let cfg_gc = OnlineConfig {
+            provider: OnlineProvider::GoogleCloud,
+            api_key: secret_gc.to_string(),
+            base_url: format!("http://127.0.0.1:{port_gc}"),
+            model: String::new(),
+        };
+        let err_gc = test_provider_connection(&cfg_gc).unwrap_err();
+        let (hdr_gc, _) = h_gc.join().unwrap();
+        assert!(hdr_gc.starts_with("POST /language/translate/v2?key=AIzaSySecretKeyNeverLeak12345"));
+        assert!(err_gc.contains("HTTP status 401"));
+        assert!(err_gc.contains("API key not valid"));
+        assert!(
+            !err_gc.contains(secret_gc),
+            "error message must never contain raw API key: {err_gc}"
+        );
     }
 }

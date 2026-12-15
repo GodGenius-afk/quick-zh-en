@@ -9,6 +9,8 @@ pub use cedict::{detect_direction, Candidate, CedictDict, TranslationDirection};
 pub use enzh::EnZhDict;
 #[allow(unused_imports)]
 pub use freq::{freq_label, EnFreqTable, ZhFreqTable};
+#[allow(unused_imports)]
+pub use online::OnlineConfig;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +31,7 @@ pub struct Translator {
     enzh: Arc<RwLock<Option<Arc<EnZhDict>>>>,
     freq: Arc<OnceLock<Arc<EnFreqTable>>>,
     zh_freq: Arc<OnceLock<Arc<ZhFreqTable>>>,
+    online_cfg: Arc<RwLock<OnlineConfig>>,
     sort_by_freq: Arc<AtomicBool>,
     pending: Arc<(Mutex<Option<(u64, String)>>, Condvar)>,
     shutdown: Arc<AtomicBool>,
@@ -40,22 +43,34 @@ impl Translator {
     pub fn new(on_online: OnlineCallback, on_dict_loaded: Option<DictLoadedCallback>) -> Self {
         let dict: Arc<OnceLock<Arc<CedictDict>>> = Arc::new(OnceLock::new());
         let zh_freq: Arc<OnceLock<Arc<ZhFreqTable>>> = Arc::new(OnceLock::new());
+        let online_cfg: Arc<RwLock<OnlineConfig>> = Arc::new(RwLock::new(OnlineConfig::default()));
         let dict_for_online = Arc::clone(&dict);
         let zh_freq_for_online = Arc::clone(&zh_freq);
+        let online_cfg_for_online = Arc::clone(&online_cfg);
         let translate_fn: TranslateFn = Box::new(move |query: &str| {
             let dict_ref = dict_for_online.get().cloned();
             let zh_freq_ref = zh_freq_for_online.get().cloned();
+            let cfg_snapshot = online_cfg_for_online
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             let lookup = move |trad: &str| -> Option<String> {
                 dict_ref
                     .as_ref()
                     .and_then(|d| d.to_simplified_fallback(trad))
             };
-            online::translate_with_simp_lookup(query, Some(&lookup), zh_freq_ref.as_deref())
+            online::translate_with_config(
+                query,
+                &cfg_snapshot,
+                Some(&lookup),
+                zh_freq_ref.as_deref(),
+            )
         });
 
         Self::with_shared_dict(
             dict,
             zh_freq,
+            online_cfg,
             on_online,
             on_dict_loaded,
             translate_fn,
@@ -73,6 +88,7 @@ impl Translator {
         Self::with_shared_dict(
             Arc::new(OnceLock::new()),
             Arc::new(OnceLock::new()),
+            Arc::new(RwLock::new(OnlineConfig::default())),
             on_online,
             on_dict_loaded,
             translate_fn,
@@ -83,6 +99,7 @@ impl Translator {
     fn with_shared_dict(
         dict: Arc<OnceLock<Arc<CedictDict>>>,
         zh_freq: Arc<OnceLock<Arc<ZhFreqTable>>>,
+        online_cfg: Arc<RwLock<OnlineConfig>>,
         on_online: OnlineCallback,
         on_dict_loaded: Option<DictLoadedCallback>,
         translate_fn: TranslateFn,
@@ -142,9 +159,20 @@ impl Translator {
             enzh,
             freq,
             zh_freq,
+            online_cfg,
             sort_by_freq,
             pending,
             shutdown,
+        }
+    }
+
+    /// Updates the active online translation provider configuration and clears stale cache entries.
+    pub fn update_online_config(&self, cfg: OnlineConfig) {
+        if let Ok(mut guard) = self.online_cfg.write() {
+            if *guard != cfg {
+                *guard = cfg;
+                online::clear_cache();
+            }
         }
     }
 
@@ -375,6 +403,14 @@ fn run_worker_loop(
     }
 }
 
+#[inline]
+fn is_generic_online_primary(pos: Option<&str>) -> bool {
+    matches!(
+        pos,
+        Some("線上翻譯" | "DeepL" | "Google API" | "MyMemory" | "AI 翻譯")
+    )
+}
+
 fn annotate_and_sort_online_candidates(
     candidates: &mut [Candidate],
     freq_table: &EnFreqTable,
@@ -392,7 +428,7 @@ fn annotate_and_sort_online_candidates(
     }
 
     let keep_primary_first = candidates.first().is_some_and(|c| {
-        c.pos.as_deref() == Some("線上翻譯") && c.text.split_whitespace().count() >= 3
+        is_generic_online_primary(c.pos.as_deref()) && c.text.split_whitespace().count() >= 3
     });
 
     let start_idx = if keep_primary_first { 1 } else { 0 };
@@ -417,7 +453,7 @@ fn annotate_and_sort_online_en_to_zh_candidates(
 
     if sort_by_freq && candidates.len() > 1 {
         let keep_primary_first = candidates.first().is_some_and(|c| {
-            c.pos.as_deref() == Some("線上翻譯")
+            is_generic_online_primary(c.pos.as_deref())
                 && (c.source_text.split_whitespace().count() >= 3
                     || (c.text.chars().count() >= 3 && c.freq_kind != Some("zh_sense")))
         });

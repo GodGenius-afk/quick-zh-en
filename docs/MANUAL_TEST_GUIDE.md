@@ -176,3 +176,15 @@
 | R-03 | 首次輸入英翻中單字 | 延遲載入 `EnZhDict`（約 0.1 秒內），總 Private 約增 `+7 MB` | ☐ |
 | R-04 | 隱藏靜置超過 `idle_unload_secs` | WebView2 子程序全部歸 `0`，`EnZhDict` 卸載並回收記憶體回待機水準 | ☐ |
 | R-05 | 磁碟快取檢查 | `%LOCALAPPDATA%\quick-zh-en\wv2` 容量受限無暴增 | ☐ |
+
+---
+
+## 第六篇：自備線上 API（BYOK）與連線測試（v26_1215_5+）
+
+| 編號 | 測試項目 | 操作步驟 | 預期結果 | 通過 |
+| :-: | --- | --- | --- | :-: |
+| B-01 | 預設免費端點警示 | 開啟設定頁，維持「免費公共端點（實驗性）」 | 顯示黃底免責提醒文字，點擊「測試連線」可回傳 `apple → 蘋果` 與延遲毫秒數 | ☐ |
+| B-02 | MyMemory 獨立端點 | 切換為「MyMemory 公開 API」→ 點擊「測試連線」 | 不填 Email 亦可連線成功；選填 Email 欄位顯示為明碼文字欄 | ☐ |
+| B-03 | DeepL / Google Cloud 官方 Key | 切換至 DeepL（或 Google Cloud）→ 貼上自有 Key → 點擊「測試連線」 | 測試未填入 Key 時顯示清楚中文錯誤；填入有效 Key 後通過測試，儲存後頂欄顯示 `離線+DeepL` / `離線+Google API` | ☐ |
+| B-04 | OpenAI 相容 Preset 與本機 Ollama | 切換至「OpenAI 相容 API」→ 分別點選 `Gemini` / `DeepSeek` / `Ollama 本機` | Base URL 與 Model 自動填入對應預設值；本機 Ollama（`http://127.0.0.1:11434/v1`）免填 Key 即可測試連線 | ☐ |
+| B-05 | 舊設定向後相容性 | 使用舊版 `config.json` 啟動新版程式 | 自動預設為 `builtin_free`，所有原有快捷鍵與開關設定完整保留不遺失 | ☐ |

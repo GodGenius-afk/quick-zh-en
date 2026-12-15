@@ -2,6 +2,18 @@
 
 All notable changes to **QuickZhEn** are documented in this file.
 
+## [26_1215_5] - 2026-12-15
+### Added
+- **Bring Your Own Key (BYOK) Multi-Provider Online Translation** (`src/config.rs`, `src/translator/online.rs`, `src/translator/mod.rs`):
+  - Added `OnlineProvider` selection (`builtin_free`, `mymemory`, `deepl`, `google_cloud`, `openai_compat`) with backward-compatible `#[serde(default)]` fields (`online_provider`, `online_api_key`, `online_api_base_url`, `online_api_model`).
+  - Generalized Windows native `WinHTTP` client (`winhttp_request`) to support `GET`/`POST`, both `https://` and `http://` (for local Ollama / LM Studio), custom ports/headers/JSON bodies, and sanitized HTTP error reporting without ever leaking API keys.
+  - Added DeepL Official API (auto-selecting `api-free.deepl.com` for `:fx` keys or `api.deepl.com`), Google Cloud Translation v2 API, MyMemory standalone mode, and OpenAI-compatible Chat Completions (OpenAI, Gemini, DeepSeek, local Ollama).
+  - Added end-to-end WinHTTP localhost mock server tests (`63` total unit tests passing).
+- **Settings UI Provider Switcher & Live Connection Test** (`ui/index.html`, `src/window.rs`, `src/main.rs`):
+  - Added provider dropdown, experimental endpoint disclaimer notice, 1-click presets (`OpenAI`, `Gemini`, `DeepSeek`, `Ollama`), masked API key toggle, inline **測試連線** button with latency feedback, and provider-specific topbar badge (`離線+DeepL` / `離線+Google API` / `離線+AI API` / `離線+MyMemory`).
+- **Online Endpoint Disclaimer** (`README.md`, `THIRD_PARTY_NOTICES.md`):
+  - Added transparent Terms of Service and rate-limit disclaimers for the default unofficial endpoint and instructions for switching to BYOK or 100% offline mode.
+
 ## [26_1215_4] - 2026-12-15
 ### Added
 - **Auto-Expanding Multi-Line Sentence Layout** (`ui/index.html`): Automatically detects multi-word phrases and sentences (both Zh→En and En→Zh) and expands the row vertically to display the complete translation and source text without `...` truncation, neatly placing POS and frequency badges below the translated text while preserving compact single-line rows for individual words.

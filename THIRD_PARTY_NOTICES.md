@@ -57,3 +57,10 @@ QuickZhEn builds with standard open-source Rust crates (primarily **MIT** / **Ap
 - `flate2` — Gzip decompression for embedded dictionaries
 - `serde` / `serde_json` — Configuration and IPC serialization
 - `windows-sys` — Raw Windows WinHTTP, Win32 Subclassing, Registry, Threading, and SendInput bindings
+
+---
+
+## 4. Online Translation Endpoints Notice
+
+- **Default Free Online Mode (`builtin_free`)**: When online fallback is enabled with the default provider, QuickZhEn queries the unofficial community Google Translate web endpoint (`translate.googleapis.com/translate_a/single`) and falls back to the public [MyMemory Translated API](https://mymemory.translated.net/doc/spec.php). The Google endpoint is **not** an official Google Cloud API, carries no uptime or format guarantees, and may be subject to rate limiting (`HTTP 429`) or provider terms restrictions. Users may disable online lookup at any time for 100% offline operation.
+- **Bring Your Own Key (BYOK Official Providers)**: When configured with a user-supplied API key (DeepL API, Google Cloud Translation v2 API, OpenAI-compatible endpoints, or MyMemory email), all requests are sent directly from the user's machine to the selected provider endpoint under that provider's Terms of Service and billing/quota rules. API keys are stored only in the local user config (`%APPDATA%\quick-zh-en\config.json`).

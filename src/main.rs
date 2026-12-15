@@ -20,7 +20,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use config::Config;
 use hotkey::HotkeyController;
-use translator::Translator;
+use translator::{OnlineConfig, Translator};
 use tray::TrayController;
 use window::{IpcRequest, PopupWindow, UserEvent};
 
@@ -70,6 +70,7 @@ fn main() {
         })),
     );
     translator.set_sort_by_frequency(config.sort_by_frequency);
+    translator.update_online_config(OnlineConfig::from(&config));
 
     let proxy_hk = proxy.clone();
     let hk_id_ref = Arc::clone(&active_hotkey_id);
@@ -110,6 +111,7 @@ fn main() {
             }
         });
 
+    let proxy_test = proxy.clone();
     let mut popup = PopupWindow::new(proxy);
     if show_on_launch {
         let _ = popup.show_or_create(&event_loop, &config, false);
@@ -162,6 +164,21 @@ fn main() {
                     });
                     let js = format!(
                         "window.__onOnlineResults && window.__onOnlineResults({payload});"
+                    );
+                    popup.eval_script(&js);
+                }
+                UserEvent::ProviderTestResult {
+                    ok,
+                    message,
+                    latency_ms,
+                } => {
+                    let payload = serde_json::json!({
+                        "ok": ok,
+                        "message": message,
+                        "latency_ms": latency_ms,
+                    });
+                    let js = format!(
+                        "window.__onProviderTestResult && window.__onProviderTestResult({payload});"
                     );
                     popup.eval_script(&js);
                 }
@@ -281,6 +298,7 @@ fn main() {
                                 }
                                 config = new_cfg;
                                 translator.set_sort_by_frequency(config.sort_by_frequency);
+                                translator.update_online_config(OnlineConfig::from(&config));
                                 let payload = serde_json::json!({
                                     "ok": true,
                                     "config": config,
@@ -291,6 +309,33 @@ fn main() {
                                 popup.eval_script(&js);
                             }
                         }
+                    }
+                    IpcRequest::TestOnlineProvider { config: test_cfg } => {
+                        let online_cfg = OnlineConfig::from(&test_cfg);
+                        let tx = proxy_test.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("provider-test".to_string())
+                            .spawn(move || {
+                                let event = match translator::online::test_provider_connection(&online_cfg) {
+                                    Ok(res) => UserEvent::ProviderTestResult {
+                                        ok: true,
+                                        message: format!(
+                                            "{} 連線成功（{} ms）：{} → {}",
+                                            res.provider_label,
+                                            res.latency_ms,
+                                            res.sample_query,
+                                            res.sample_translation
+                                        ),
+                                        latency_ms: res.latency_ms,
+                                    },
+                                    Err(err) => UserEvent::ProviderTestResult {
+                                        ok: false,
+                                        message: format!("連線失敗：{err}"),
+                                        latency_ms: 0,
+                                    },
+                                };
+                                let _ = tx.send_event(event);
+                            });
                     }
                     IpcRequest::OpenSettings => {
                         let _ = popup.show_or_create(event_loop, &config, true);

@@ -6,6 +6,17 @@ use serde::{Deserialize, Serialize};
 const APP_DIR_NAME: &str = "quick-zh-en";
 const CONFIG_FILE_NAME: &str = "config.json";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OnlineProvider {
+    #[default]
+    BuiltinFree,
+    Mymemory,
+    Deepl,
+    GoogleCloud,
+    OpenaiCompat,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -15,6 +26,10 @@ pub struct Config {
     pub online_enabled: bool,
     pub sort_by_frequency: bool,
     pub idle_unload_secs: u64,
+    pub online_provider: OnlineProvider,
+    pub online_api_key: String,
+    pub online_api_base_url: String,
+    pub online_api_model: String,
 }
 
 impl Default for Config {
@@ -26,6 +41,10 @@ impl Default for Config {
             online_enabled: true,
             sort_by_frequency: true,
             idle_unload_secs: 180,
+            online_provider: OnlineProvider::BuiltinFree,
+            online_api_key: String::new(),
+            online_api_base_url: String::new(),
+            online_api_model: String::new(),
         }
     }
 }
@@ -108,6 +127,10 @@ mod tests {
         assert!(cfg.online_enabled);
         assert!(cfg.sort_by_frequency);
         assert_eq!(cfg.idle_unload_secs, 180);
+        assert_eq!(cfg.online_provider, OnlineProvider::BuiltinFree);
+        assert!(cfg.online_api_key.is_empty());
+        assert!(cfg.online_api_base_url.is_empty());
+        assert!(cfg.online_api_model.is_empty());
     }
 
     #[test]
@@ -119,6 +142,30 @@ mod tests {
         assert!(parsed.online_enabled);
         assert!(parsed.sort_by_frequency);
         assert_eq!(parsed.idle_unload_secs, 180);
+        assert_eq!(parsed.online_provider, OnlineProvider::BuiltinFree);
+        assert!(parsed.online_api_key.is_empty());
+        assert!(parsed.online_api_base_url.is_empty());
+        assert!(parsed.online_api_model.is_empty());
+    }
+
+    #[test]
+    fn legacy_v26_1215_4_config_deserializes_with_builtin_free() {
+        let legacy_json = r#"{
+            "hotkey": "Alt+Q",
+            "auto_start": false,
+            "auto_paste": true,
+            "online_enabled": true,
+            "sort_by_frequency": true,
+            "idle_unload_secs": 300
+        }"#;
+        let parsed: Config = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.hotkey, "Alt+Q");
+        assert!(!parsed.auto_start);
+        assert_eq!(parsed.idle_unload_secs, 300);
+        assert_eq!(parsed.online_provider, OnlineProvider::BuiltinFree);
+        assert!(parsed.online_api_key.is_empty());
+        assert!(parsed.online_api_base_url.is_empty());
+        assert!(parsed.online_api_model.is_empty());
     }
 
     #[test]
@@ -141,6 +188,10 @@ mod tests {
             online_enabled: false,
             sort_by_frequency: false,
             idle_unload_secs: 300,
+            online_provider: OnlineProvider::OpenaiCompat,
+            online_api_key: "sk-test-123".to_string(),
+            online_api_base_url: "https://api.openai.com/v1".to_string(),
+            online_api_model: "gpt-4o-mini".to_string(),
         };
         custom.save_to_path(&path).unwrap();
 

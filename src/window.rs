@@ -32,7 +32,7 @@ use crate::translator::Candidate;
 const POPUP_WIDTH_LOGICAL: f64 = 600.0;
 const POPUP_DEFAULT_HEIGHT_LOGICAL: f64 = 440.0;
 const POPUP_MIN_HEIGHT_LOGICAL: f64 = 68.0;
-const POPUP_MAX_HEIGHT_LOGICAL: f64 = 440.0;
+const POPUP_MAX_HEIGHT_LOGICAL: f64 = 540.0;
 
 const WV2_BROWSER_ARGS: &str = "--disk-cache-size=1048576 --media-cache-size=1 --disable-gpu-shader-disk-cache --disable-background-networking";
 const INDEX_HTML: &str = include_str!("../ui/index.html");
@@ -82,6 +82,7 @@ pub enum IpcRequest {
     Dismiss,
     Resize { height: f64 },
     SaveConfig { config: Config },
+    TestOnlineProvider { config: Config },
     OpenSettings,
     StartDrag,
 }
@@ -97,6 +98,11 @@ pub enum UserEvent {
         id: u64,
         results: Vec<Candidate>,
         error: Option<String>,
+    },
+    ProviderTestResult {
+        ok: bool,
+        message: String,
+        latency_ms: u64,
     },
     IdleTick,
     DictLoaded,
@@ -567,6 +573,15 @@ mod tests {
                 paste: true
             }
         );
+
+        let test_provider: IpcRequest = serde_json::from_str(
+            r#"{"type":"test_online_provider","config":{"hotkey":"Alt+Space","auto_start":true,"auto_paste":true,"online_enabled":true,"sort_by_frequency":true,"idle_unload_secs":180,"online_provider":"deepl","online_api_key":"k:fx","online_api_base_url":"","online_api_model":""}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            test_provider,
+            IpcRequest::TestOnlineProvider { .. }
+        ));
     }
 
     #[test]

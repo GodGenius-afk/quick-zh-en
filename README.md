@@ -16,6 +16,7 @@
 - **自動雙向偵測（中文 ⇄ 英文）**：
   - **中翻英（`Zh → En`）**：離線 CC-CEDICT（113,872 詞條）0ms 即時出字 + 線上 Google 翻譯（`dt=t&dt=bd` 含詞性同義詞）與 MyMemory 250ms 防抖備援，並依 **Google 英文語料庫前 60,000 字 Zipf 詞頻** 將最常用單字排在最前面（標註 `極常用`／`常用`／`一般`／`罕見`）。
   - **英翻中（`En → Zh`）**：融合 **ECDICT + WordNet COW + CC-CEDICT** 與 **OpenCC `s2twp` 台灣正體在地化**（64,967 核心詞頭 + 48,029 詞形還原），離線即可呈現真實詞性（名詞／動詞／形容詞…）與詞形自動還原（如 `running → run`、`went → go`）；線上同時結合 Google `dt=bd` 詞義代表度權重與 60,000 詞繁體中文詞頻排序（支援反譯碰撞過濾與最多 24 筆可捲動釋義）。
+  - **自備官方翻譯 API（BYOK）與連線測試**：支援於設定頁面自由選擇 **DeepL 官方 API**、**Google Cloud Translation v2 API**、**MyMemory 公開 API**、**OpenAI 相容端點**（內建一鍵套用 OpenAI、Gemini、DeepSeek、本機 Ollama）或預設公共端點，並內建即時 **「測試連線」** 驗證適配性；亦可一鍵切換為 **100% 純離線模式**。
 - **長句自動多行展開**：偵測到輸入或翻譯為句子／長片語時，自動展開多行完整顯示譯文與原文（不以 `...` 截斷），短單字則維持精簡 Spotlight 單行卡片。
 - **極速鍵盤流 & 微軟注音相容**：
   - 預設全域快捷鍵 `Alt + Space`（可在設定自訂）於滑鼠所在螢幕置中喚出。
@@ -45,7 +46,7 @@
 
 ## 下載與安裝
 
-請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1215_4`）：
+請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1215_5`）：
 
 - **一般使用者（推薦）**：下載 `QuickZhEn-Setup-<版本>-Universal.exe`（自動偵測 x64 / ARM64、免 UAC 權限、繁體中文精靈介面，覆蓋安裝會自動停止舊程序）。
 - **免安裝版（Portable）**：下載 `QuickZhEn-Portable-<版本>-win64-x64.zip` 或 `win64-arm64.zip`，解壓後直接執行 `quick-zh-en.exe`（僅需系統內建 Microsoft Edge WebView2 Runtime；Windows 11 已預載）。
@@ -99,7 +100,7 @@
 - 安裝 Visual Studio Build Tools（勾選 **Desktop development with C++**，若需編譯 ARM64 請加選 **MSVC C++ ARM64/ARM64EC build tools**）。
 - *(選用，僅打包安裝檔需要)* 安裝 [Inno Setup 6](https://jrsoftware.org/isinfo.php)。
 
-### 2. 執行單元測試（目前共 57 項）
+### 2. 執行單元測試（目前共 63 項）
 ```powershell
 cargo test
 ```
@@ -116,7 +117,7 @@ cargo build --release --target aarch64-pc-windows-msvc
 ### 4. 一鍵測試、編譯並產出全部安裝包與免安裝 ZIP
 ```powershell
 # 產出 Universal / x64 / arm64 安裝檔與 Portable ZIP 至 release\<版號>\
-powershell -ExecutionPolicy Bypass -File installer\build-installers.ps1 -Version 26_1215_4 -Target all
+powershell -ExecutionPolicy Bypass -File installer\build-installers.ps1 -Version 26_1215_5 -Target all
 ```
 
 ---
@@ -139,7 +140,7 @@ quick-zh-en/
 │       ├── enzh.rs                      # 多源離線英漢詞典 EnZhDict (詞性 + 詞形還原)
 │       ├── cedict.rs                    # CC-CEDICT 雙向離線詞典
 │       ├── freq.rs                      # 60k 英文 & 60k 繁體中文 Zipf 詞頻表
-│       └── online.rs                    # 原生 WinHTTP Google (zh-TW/zh-CN) & MyMemory 查詢
+│       └── online.rs                    # 原生 WinHTTP 多來源線上翻譯（DeepL/Google Cloud/OpenAI/MyMemory/公共端點）與連線測試
 ├── ui/index.html                        # 零外部依賴 Spotlight UI、IME 防護與設定面板
 ├── assets/                              # 壓縮離線詞庫、詞頻表與圖示
 ├── installer/                           # Inno Setup 腳本、繁中語系與一鍵打包腳本
@@ -148,6 +149,16 @@ quick-zh-en/
 ├── CHANGELOG.md / CONTRIBUTING.md
 └── LICENSE / THIRD_PARTY_NOTICES.md
 ```
+
+---
+
+## 線上翻譯端點免責聲明（Online Translation Disclaimer）
+
+- **預設免費線上端點**：本專案預設之「離線＋線上」模式下，會透過 Windows 原生 WinHTTP 呼叫非官方／社群常用之免費 Google Translate 前端介面（`translate_a/single`）及公開的 MyMemory API；該端點**並非** Google Cloud Translation 官方授權或付費 API，亦不提供任何 SLA 保證。
+- **服務條款與可用性風險**：自動化查詢非官方公開端點可能受限於來源端之速率限制（`HTTP 429`）、介面格式變更或服務條款（ToS）限制；使用者應自行評估使用風險並遵守相關服務條款。
+- **純離線與自備官方 API Key 選項**：
+  - 您可隨時於設定面板將 **「啟用線上翻譯備援」** 關閉，切換為 **100% 純離線模式**（僅使用本機內嵌多源詞典與詞頻表，不發出任何網路請求）。
+  - 自 `v26_1215_5` 起，亦可於設定中選擇 **BYOK（自備官方 API Key）**，改用您自己申請的官方 **DeepL API**、**Google Cloud Translation API**、**MyMemory** 或 **OpenAI 相容 API**（OpenAI / Gemini / DeepSeek / 本機 Ollama 等）。
 
 ---
 
