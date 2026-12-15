@@ -5,6 +5,7 @@ use flate2::read::GzDecoder;
 
 #[allow(dead_code)]
 const EN_FREQ_GZ: &[u8] = include_bytes!("../../assets/en_freq_top60k.tsv.gz");
+const ZH_FREQ_GZ: &[u8] = include_bytes!("../../assets/zh_freq_top60k.tsv.gz");
 
 #[allow(dead_code)]
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -223,6 +224,186 @@ impl EnFreqTable {
     }
 }
 
+/// Compact in-memory Traditional Chinese word frequency lookup table storing Zipf × 10 scores (`1..=80`).
+pub struct ZhFreqTable {
+    scores: HashMap<u64, u8>,
+}
+
+impl ZhFreqTable {
+    /// Decompresses and loads the embedded top-60k Traditional Chinese corpus frequency table.
+    pub fn load() -> Result<Self, String> {
+        let decoder = GzDecoder::new(ZH_FREQ_GZ);
+        let reader = BufReader::with_capacity(32 * 1024, decoder);
+        Self::from_tsv_reader(reader)
+    }
+
+    /// Parses a `word\tzipf_x10` UTF-8 TSV stream into a `ZhFreqTable`.
+    pub fn from_tsv_reader<R: BufRead>(mut reader: R) -> Result<Self, String> {
+        let mut scores: HashMap<u64, u8> = HashMap::with_capacity(64_000);
+        let mut line = String::with_capacity(64);
+
+        loop {
+            line.clear();
+            let bytes_read = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("Failed to read Chinese frequency stream: {e}"))?;
+            if bytes_read == 0 {
+                break;
+            }
+
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let mut cols = trimmed.splitn(2, '\t');
+            let (Some(word), Some(score_str)) = (cols.next(), cols.next()) else {
+                continue;
+            };
+            let word = word.trim();
+            let score_str = score_str.trim();
+            if word.is_empty() || word.len() > 64 {
+                continue;
+            }
+            let Ok(score) = score_str.parse::<u8>() else {
+                continue;
+            };
+            if score == 0 {
+                continue;
+            }
+
+            let hash = fnv1a64(word.as_bytes());
+            scores
+                .entry(hash)
+                .and_modify(|existing| {
+                    if score > *existing {
+                        *existing = score;
+                    }
+                })
+                .or_insert(score);
+        }
+
+        scores.shrink_to_fit();
+        Ok(Self { scores })
+    }
+
+    /// Returns the number of indexed Traditional Chinese entries in the frequency table.
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.scores.len()
+    }
+
+    /// Returns true if the frequency table contains no entries.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.scores.is_empty()
+    }
+
+    /// Looks up the exact Zipf × 10 frequency score (`0..=80`) for a Traditional Chinese word.
+    pub fn word_zipf_x10(&self, zh: &str) -> u8 {
+        let w = zh.trim();
+        if w.is_empty() || w.len() > 64 {
+            return 0;
+        }
+        self.scores.get(&fnv1a64(w.as_bytes())).copied().unwrap_or(0)
+    }
+
+    /// Computes a Zipf × 10 frequency score (`0..=80`) for a Traditional Chinese word or phrase:
+    /// 1. Direct lookup of the full string.
+    /// 2. Lookup after stripping ASCII/fullwidth parenthetical annotations.
+    /// 3. For multi-character Chinese compounds not directly indexed, falls back to a penalized
+    ///    blend of constituent character scores (capped at 21 — below the 60k table floor — so
+    ///    unindexed jargon made of common characters never outranks indexed common words;
+    ///    returns `0` if any constituent CJK character is unknown).
+    pub fn phrase_zipf_x10(&self, zh: &str) -> u8 {
+        let trimmed = zh.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+
+        let direct = self.word_zipf_x10(trimmed);
+        if direct > 0 {
+            return direct;
+        }
+
+        let cleaned = strip_zh_parentheticals(trimmed);
+        let cleaned_trim = cleaned.trim();
+        if !cleaned_trim.is_empty() && cleaned_trim != trimmed {
+            let cleaned_hit = self.word_zipf_x10(cleaned_trim);
+            if cleaned_hit > 0 {
+                return cleaned_hit;
+            }
+        }
+
+        let target = if cleaned_trim.is_empty() {
+            trimmed
+        } else {
+            cleaned_trim
+        };
+
+        let mut char_count: usize = 0;
+        let mut sum: u32 = 0;
+        let mut min_score: u8 = u8::MAX;
+        let mut utf8_buf = [0u8; 4];
+
+        for ch in target.chars() {
+            if !is_cjk_char(ch) {
+                continue;
+            }
+            char_count += 1;
+            let s = ch.encode_utf8(&mut utf8_buf);
+            let score = self.scores.get(&fnv1a64(s.as_bytes())).copied().unwrap_or(0);
+            if score == 0 {
+                return 0;
+            }
+            sum += score as u32;
+            if score < min_score {
+                min_score = score;
+            }
+        }
+
+        if char_count < 2 || min_score == u8::MAX {
+            return 0;
+        }
+
+        let avg = (sum / char_count as u32) as u8;
+        let blended = ((avg as u16 + min_score as u16) / 2) as u8;
+        let penalty = (28 + (char_count.saturating_sub(2) * 2).min(8)) as u8;
+        blended.saturating_sub(penalty).clamp(1, 21)
+    }
+}
+
+#[inline]
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+    )
+}
+
+fn strip_zh_parentheticals(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    for ch in input.chars() {
+        match ch {
+            '(' | '（' | '[' | '【' => {
+                depth += 1;
+            }
+            ')' | '）' | ']' | '】' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Maps a Zipf × 10 score (`0..=80`) to a concise Traditional Chinese frequency badge label.
 #[allow(dead_code)]
 pub fn freq_label(zipf_x10: u8) -> Option<&'static str> {
@@ -367,5 +548,55 @@ mod tests {
         assert_eq!(freq_label(49), Some("常用"));
         assert_eq!(freq_label(50), Some("極常用"));
         assert_eq!(freq_label(80), Some("極常用"));
+    }
+
+    #[test]
+    fn zh_freq_table_parses_looks_up_and_falls_back_cleanly() {
+        let sample = "\
+銀行\t55
+電腦\t58
+電\t52
+腦\t49
+桌\t45
+光\t56
+";
+        let table = ZhFreqTable::from_tsv_reader(sample.as_bytes()).unwrap();
+        assert_eq!(table.len(), 6);
+        assert!(!table.is_empty());
+
+        // Direct lookups
+        assert_eq!(table.word_zipf_x10("銀行"), 55);
+        assert_eq!(table.word_zipf_x10("電腦"), 58);
+        assert_eq!(table.word_zipf_x10("佡"), 0);
+
+        // Parenthetical stripping
+        assert_eq!(table.phrase_zipf_x10("銀行（金融機構）"), 55);
+        assert_eq!(table.phrase_zipf_x10("銀行 (finance)"), 55);
+
+        // Multi-char fallback: strictly below indexed corpus floor (<= 21), non-zero when all chars known
+        let desk = table.phrase_zipf_x10("電腦桌");
+        assert!(desk > 0 && desk <= 21, "expected penalized fallback in 1..=21 for 電腦桌, got {desk}");
+
+        // Compound containing unknown rare char returns 0
+        assert_eq!(table.phrase_zipf_x10("佡光"), 0);
+        // Single unknown char returns 0
+        assert_eq!(table.phrase_zipf_x10("佡"), 0);
+        // Empty input returns 0
+        assert_eq!(table.phrase_zipf_x10("   "), 0);
+    }
+
+    #[test]
+    fn embedded_zh_table_loads_over_40k_entries_and_ranks_taiwan_terms() {
+        let table = ZhFreqTable::load().expect("embedded zh_freq_top60k.tsv.gz should load");
+        assert!(
+            table.len() > 40_000,
+            "expected > 40,000 Traditional Chinese entries, got {}",
+            table.len()
+        );
+        assert!(table.word_zipf_x10("銀行") > table.word_zipf_x10("堤岸"));
+        assert!(table.word_zipf_x10("電腦") >= table.word_zipf_x10("計算機"));
+        assert!(table.word_zipf_x10("蘋果") >= 50);
+        assert!(table.word_zipf_x10("軟體") > table.word_zipf_x10("軟件"));
+        assert_eq!(table.word_zipf_x10("佡"), 0);
     }
 }

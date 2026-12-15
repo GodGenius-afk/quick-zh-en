@@ -64,9 +64,44 @@
     .topbar {
       display: flex;
       align-items: center;
-      gap: 10px;
-      padding: 12px 14px;
+      gap: 8px;
+      padding: 12px 14px 12px 10px;
       border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    }
+
+    .drag-handle {
+      flex-shrink: 0;
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      cursor: grab;
+      touch-action: none;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .drag-handle svg {
+      width: 15px;
+      height: 15px;
+      pointer-events: none;
+    }
+
+    .drag-handle:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .drag-handle:active {
+      cursor: grabbing;
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.1);
+      color: var(--text-primary);
     }
 
     .search-icon {
@@ -92,7 +127,7 @@
 
     #q::placeholder {
       color: var(--text-muted);
-      font-size: 14px;
+      font-size: 13px;
     }
 
     .icon-clear {
@@ -468,10 +503,10 @@
 
     /* Settings View */
     .settings-view {
-      padding: 12px 16px 14px 16px;
+      padding: 9px 16px 11px 16px;
       display: flex;
       flex-direction: column;
-      gap: 11px;
+      gap: 6px;
     }
 
     .settings-header {
@@ -496,7 +531,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 5px 0;
+      padding: 3px 0;
     }
 
     .setting-label {
@@ -608,7 +643,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding-top: 8px;
+      padding-top: 7px;
       border-top: 1px solid rgba(255, 255, 255, 0.08);
     }
 
@@ -675,6 +710,23 @@
     <div class="card" id="card">
       <!-- Top Input Bar -->
       <div class="topbar">
+        <button
+          id="dragHandle"
+          class="drag-handle"
+          type="button"
+          tabindex="-1"
+          title="按住拖曳移動視窗"
+          aria-label="拖曳移動視窗"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="5 9 2 12 5 15"></polyline>
+            <polyline points="9 5 12 2 15 5"></polyline>
+            <polyline points="15 19 12 22 9 19"></polyline>
+            <polyline points="19 9 22 12 19 15"></polyline>
+            <line x1="2" y1="12" x2="22" y2="12"></line>
+            <line x1="12" y1="2" x2="12" y2="22"></line>
+          </svg>
+        </button>
         <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="11" cy="11" r="7"></circle>
           <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
@@ -682,7 +734,7 @@
         <input
           id="q"
           type="text"
-          placeholder="輸入中文或英文詞彙雙向翻譯... (Enter 貼上 / Esc 關閉)"
+          placeholder="輸入中英文詞彙雙向翻譯... (Enter 貼上 / Esc 關閉)"
           autocomplete="off"
           autocapitalize="off"
           spellcheck="false"
@@ -756,8 +808,8 @@
 
         <div class="setting-row">
           <div class="setting-label">
-            <strong>依英文常用度自動排序</strong>
-            <span>查詢中翻英時依據英文語料庫使用頻率由常用到罕見排序</span>
+            <strong>依常用度自動排序</strong>
+            <span>中翻英依英文詞頻、英翻中依詞義代表度與中文詞頻由常用到罕見排序</span>
           </div>
           <label class="switch">
             <input id="cfgSortByFrequency" type="checkbox" checked />
@@ -822,6 +874,7 @@
       var feedbackTimer = 0;
 
       var shellEl = document.getElementById("shell");
+      var dragHandle = document.getElementById("dragHandle");
       var qEl = document.getElementById("q");
       var clearBtn = document.getElementById("clearBtn");
       var dirPill = document.getElementById("dirPill");
@@ -997,6 +1050,17 @@
         return "";
       }
 
+      function isSpecificPos(pos) {
+        return Boolean(pos && pos !== "詞典" && pos !== "線上翻譯");
+      }
+
+      function freqKindPriority(kind) {
+        if (kind === "zh_sense") return 3;
+        if (kind === "zh_dict") return 2;
+        if (kind === "zh_zipf" || kind === "en_zipf") return 1;
+        return 0;
+      }
+
       function mergeCandidateMeta(target, incoming) {
         var incomingTier = typeof incoming.match_tier === "number" ? incoming.match_tier : null;
         var targetTier = typeof target.match_tier === "number" ? target.match_tier : null;
@@ -1008,20 +1072,73 @@
 
         var incomingFreq = typeof incoming.freq_score === "number" ? incoming.freq_score : null;
         var targetFreq = typeof target.freq_score === "number" ? target.freq_score : null;
-        if (incomingFreq !== null) {
-          if (targetFreq === null || incomingFreq > targetFreq) {
+        var incomingKind = incoming.freq_kind || null;
+        var targetKind = target.freq_kind || null;
+        var incomingPrio = freqKindPriority(incomingKind);
+        var targetPrio = freqKindPriority(targetKind);
+
+        if (incomingPrio > targetPrio) {
+          if (incomingFreq !== null) {
             target.freq_score = incomingFreq;
             target.freq_label = incoming.freq_label || null;
-          } else if (incomingFreq === targetFreq && !target.freq_label && incoming.freq_label) {
+            target.freq_kind = incomingKind;
+          } else if (incoming.freq_label) {
             target.freq_label = incoming.freq_label;
+            target.freq_kind = incomingKind;
           }
-        } else if (!target.freq_label && incoming.freq_label) {
-          target.freq_label = incoming.freq_label;
+        } else if (targetPrio > incomingPrio) {
+          if (targetFreq === null && incomingFreq !== null) {
+            target.freq_score = incomingFreq;
+            target.freq_label = incoming.freq_label || target.freq_label || null;
+            target.freq_kind = incomingKind || targetKind;
+          }
+        } else {
+          if (incomingFreq !== null) {
+            if (targetFreq === null || incomingFreq > targetFreq) {
+              target.freq_score = incomingFreq;
+              target.freq_label = incoming.freq_label || null;
+              if (incomingKind) {
+                target.freq_kind = incomingKind;
+              }
+            } else if (incomingFreq === targetFreq) {
+              if (!target.freq_label && incoming.freq_label) {
+                target.freq_label = incoming.freq_label;
+              }
+              if (!target.freq_kind && incomingKind) {
+                target.freq_kind = incomingKind;
+              }
+            }
+          } else {
+            if (!target.freq_label && incoming.freq_label) {
+              target.freq_label = incoming.freq_label;
+            }
+            if (!target.freq_kind && incomingKind) {
+              target.freq_kind = incomingKind;
+            }
+          }
+        }
+
+        if (!isSpecificPos(target.pos) && isSpecificPos(incoming.pos)) {
+          target.pos = incoming.pos;
         }
 
         if (!target.note && incoming.note) {
           target.note = incoming.note;
         }
+      }
+
+      function senseRank(item) {
+        if (!item) return 2;
+        var score = typeof item.freq_score === "number" ? item.freq_score : 0;
+        if (item.freq_kind === "zh_sense") {
+          if (score >= 50) return 0;
+          if (score >= 30) return 1;
+          return 2;
+        }
+        if (item.freq_kind === "zh_dict") {
+          return score >= 40 ? 1 : 2;
+        }
+        return 2;
       }
 
       function mergeResults() {
@@ -1048,21 +1165,13 @@
         pushOrMerge(offlineResults);
         pushOrMerge(onlineResults);
 
-        var hasFreqScore = false;
-        for (i = 0; i < out.length; i++) {
-          if (typeof out[i].freq_score === "number") {
-            hasFreqScore = true;
-            break;
-          }
-        }
-
         var trimmedQ = qEl.value.trim();
         var isEnToZh =
           trimmedQ.length > 0 &&
           !/[\u3100-\u312F\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/.test(trimmedQ) &&
           /[A-Za-z]/.test(trimmedQ);
 
-        if (Boolean(currentConfig.sort_by_frequency) && (hasFreqScore || !isEnToZh) && out.length > 1) {
+        if (Boolean(currentConfig.sort_by_frequency) && out.length > 1) {
           var wrapped = [];
           for (i = 0; i < out.length; i++) {
             wrapped.push({ item: out[i], idx: i });
@@ -1071,6 +1180,12 @@
             var tierA = typeof a.item.match_tier === "number" ? a.item.match_tier : 0;
             var tierB = typeof b.item.match_tier === "number" ? b.item.match_tier : 0;
             if (tierA !== tierB) return tierA - tierB;
+
+            if (isEnToZh && tierA === 0) {
+              var senseA = senseRank(a.item);
+              var senseB = senseRank(b.item);
+              if (senseA !== senseB) return senseA - senseB;
+            }
 
             var freqA = typeof a.item.freq_score === "number" ? a.item.freq_score : 0;
             var freqB = typeof b.item.freq_score === "number" ? b.item.freq_score : 0;
@@ -1084,7 +1199,8 @@
           }
         }
 
-        mergedResults = out.slice(0, 12);
+        var maxResults = isEnToZh ? 24 : 12;
+        mergedResults = out.slice(0, maxResults);
         if (mergedResults.length === 0) {
           activeIndex = 0;
         } else if (activeIndex >= mergedResults.length) {
@@ -1098,6 +1214,28 @@
         if (label === "一般") return "freq-mid";
         if (label === "罕見") return "freq-rare";
         return "freq-mid";
+      }
+
+      function buildFreqTitle(item) {
+        var hasScore = typeof item.freq_score === "number";
+        if (item.freq_kind === "zh_sense") {
+          return hasScore
+            ? "該英文單字常用代表意思（權重分 " + item.freq_score + "/80）"
+            : "該英文單字常用代表意思";
+        }
+        if (item.freq_kind === "zh_dict") {
+          return hasScore
+            ? "離線多詞典詞義代表度（權重分 " + item.freq_score + "/80）"
+            : "離線多詞典詞義代表度";
+        }
+        if (item.freq_kind === "zh_zipf") {
+          return hasScore
+            ? "中文語料詞頻 Zipf " + (item.freq_score / 10).toFixed(1)
+            : "中文語料詞頻";
+        }
+        return hasScore
+          ? "英文語料頻率 Zipf " + (item.freq_score / 10).toFixed(1)
+          : "英文語料頻率";
       }
 
       function renderResults() {
@@ -1149,9 +1287,7 @@
             var freqHtml = "";
             if (item.freq_label) {
               var freqCls = "freq-pill " + freqPillClass(item.freq_label);
-              var freqTitle = typeof item.freq_score === "number"
-                ? "英文語料頻率 Zipf " + (item.freq_score / 10).toFixed(1)
-                : "英文語料頻率";
+              var freqTitle = buildFreqTitle(item);
               freqHtml =
                 '<span class="' + freqCls + '" title="' + escapeHtml(freqTitle) + '">' +
                   escapeHtml(item.freq_label) +
@@ -1300,6 +1436,17 @@
 
         return mods.join("+") + "+" + keyName;
       }
+
+      // Dedicated Top-Left Drag Handle (only this element starts window drag)
+      dragHandle.addEventListener("mousedown", function (e) {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        postIpc({ type: "start_drag" });
+      });
+
+      dragHandle.addEventListener("dragstart", function (e) {
+        e.preventDefault();
+      });
 
       // Input & IME Composition Handling
       qEl.addEventListener("compositionstart", function () {
@@ -1538,6 +1685,7 @@
           currentConfig = Object.assign({}, DEFAULT_CONFIG, data.config);
           updateModePill();
           populateSettingsForm(currentConfig);
+          renderResults();
         }
         if (data.ok) {
           showCfgFeedback("設定已儲存", "ok");

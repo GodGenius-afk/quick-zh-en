@@ -13,12 +13,18 @@ use windows_sys::Win32::Networking::WinHttp::{
 };
 
 use super::cedict::{detect_direction, Candidate, TranslationDirection};
+use super::freq::{freq_label, ZhFreqTable};
 
 const MAX_CACHE_ENTRIES: usize = 256;
-const MAX_ONLINE_RESULTS: usize = 12;
+const MAX_ONLINE_ZH_TO_EN_RESULTS: usize = 12;
+pub(crate) const MAX_ONLINE_EN_TO_ZH_RESULTS: usize = 24;
+const MAX_GOOGLE_COLLECT_BEFORE_SORT: usize = 128;
+const PRIMARY_EN_TO_ZH_MIN_SCORE: u8 = 70;
+const VIA_BACK_MIN_ZH_FREQ: u8 = 28;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS: i32 = 2000;
 const SEND_RECV_TIMEOUT_MS: i32 = 4000;
+const CN_SCORE_TIMEOUT_MS: i32 = 2500;
 
 struct WinHttpHandle(*mut c_void);
 
@@ -115,13 +121,26 @@ pub fn percent_encode(input: &str) -> String {
 
 /// Translates `query` bidirectionally using the bounded cache, Google Translate primary endpoint,
 /// and MyMemory fallback endpoint. Never panics on network failures.
+#[allow(dead_code)]
 pub fn translate(query: &str) -> Result<Vec<Candidate>, String> {
+    translate_with_simp_lookup(query, None, None)
+}
+
+/// Translates `query` bidirectionally, optionally using a Traditional-to-Simplified lookup
+/// and `ZhFreqTable` sanity gate to align Google `tl=zh-CN` `dt=bd` sense scores onto
+/// `tl=zh-TW` Traditional candidates without borrowing high scores onto rare collided words.
+pub fn translate_with_simp_lookup(
+    query: &str,
+    trad_to_simp: Option<&(dyn Fn(&str) -> Option<String> + Sync)>,
+    zh_freq: Option<&ZhFreqTable>,
+) -> Result<Vec<Candidate>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
 
-    let (sl, tl, cache_key) = match detect_direction(q) {
+    let direction = detect_direction(q);
+    let (sl, tl, cache_key) = match direction {
         TranslationDirection::ZhToEn => ("zh-TW", "en", format!("zh2en:{q}")),
         TranslationDirection::EnToZh => {
             ("en", "zh-TW", format!("en2zh:{}", q.to_ascii_lowercase()))
@@ -139,8 +158,41 @@ pub fn translate(query: &str) -> Result<Vec<Candidate>, String> {
         "/translate_a/single?client=gtx&sl={sl}&tl={tl}&dt=t&dt=bd&q={encoded}"
     );
 
-    let google_err = match winhttp_https_get("translate.googleapis.com", &google_path) {
-        Ok(body) => match parse_google_response(&body, q) {
+    let fetch_cn_scores = direction == TranslationDirection::EnToZh
+        && q.len() <= 64
+        && q.split_whitespace().count() <= 3;
+
+    let (tw_res, cn_scores) = if fetch_cn_scores {
+        let cn_path = format!(
+            "/translate_a/single?client=gtx&sl=en&tl=zh-CN&dt=bd&q={encoded}"
+        );
+        std::thread::scope(|s| {
+            let cn_handle = s.spawn(|| {
+                winhttp_https_get_with_timeout(
+                    "translate.googleapis.com",
+                    &cn_path,
+                    CONNECT_TIMEOUT_MS,
+                    CN_SCORE_TIMEOUT_MS,
+                )
+                .ok()
+                .map(|body| parse_google_sense_scores(&body))
+            });
+            let tw = winhttp_https_get("translate.googleapis.com", &google_path);
+            let cn = cn_handle.join().ok().flatten();
+            (tw, cn)
+        })
+    } else {
+        (winhttp_https_get("translate.googleapis.com", &google_path), None)
+    };
+
+    let google_err = match tw_res {
+        Ok(body) => match parse_google_response_with_scores(
+            &body,
+            q,
+            cn_scores.as_ref(),
+            trad_to_simp,
+            zh_freq,
+        ) {
             Ok(candidates) if !candidates.is_empty() => {
                 store_in_cache(&cache_key, &candidates);
                 return Ok(candidates);
@@ -184,6 +236,15 @@ fn last_win_err(context: &str) -> String {
 }
 
 fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<String, String> {
+    winhttp_https_get_with_timeout(host, path_and_query, CONNECT_TIMEOUT_MS, SEND_RECV_TIMEOUT_MS)
+}
+
+fn winhttp_https_get_with_timeout(
+    host: &str,
+    path_and_query: &str,
+    connect_timeout_ms: i32,
+    send_recv_timeout_ms: i32,
+) -> Result<String, String> {
     let agent = to_wide_null("QuickZhEn/0.1");
     let host_w = to_wide_null(host);
     let verb_w = to_wide_null("GET");
@@ -203,10 +264,10 @@ fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<String, String>
     let timeouts_ok = unsafe {
         WinHttpSetTimeouts(
             session.as_ptr(),
-            CONNECT_TIMEOUT_MS,
-            CONNECT_TIMEOUT_MS,
-            SEND_RECV_TIMEOUT_MS,
-            SEND_RECV_TIMEOUT_MS,
+            connect_timeout_ms,
+            connect_timeout_ms,
+            send_recv_timeout_ms,
+            send_recv_timeout_ms,
         )
     };
     if timeouts_ok == 0 {
@@ -308,16 +369,246 @@ fn winhttp_https_get(host: &str, path_and_query: &str) -> Result<String, String>
     String::from_utf8(body).map_err(|e| format!("Invalid UTF-8 from {host}: {e}"))
 }
 
+/// Maps Google Translate `dt=bd` sense weight (`parts[3]`, typically `1e-7..=1.0`)
+/// onto the `1..=80` scale aligned with `freq_label`:
+/// - `>= 0.0316` -> `50..=80` ("極常用")
+/// - `0.00316..0.0316` -> `40..=49` ("常用")
+/// - `0.000316..0.00316` -> `30..=39` ("一般")
+/// - `< 0.000316` -> `1..=29` ("罕見")
+pub fn map_google_sense_score(raw: f64) -> Option<u8> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let mapped = (65.0 + 10.0 * raw.log10()).round().clamp(1.0, 80.0);
+    Some(mapped as u8)
+}
+
+#[derive(Clone, Debug)]
+enum BackMatch {
+    Unique(String, Option<f64>),
+    Ambiguous,
+}
+
+/// Result of looking up a Google `zh-CN` sense weight for a `zh-TW` candidate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SenseMatch {
+    pub score: f64,
+    pub via_back: bool,
+}
+
+/// Lookup table built from Google `tl=zh-CN` `dt=bd` `parts[3]` scores so `tl=zh-TW`
+/// Traditional Chinese entries (which omit `parts[3]`) can inherit accurate sense weights
+/// while preventing reverse-translation key collisions from leaking high scores to rare words.
+#[derive(Default, Debug)]
+pub struct SenseScoreLookup {
+    by_pos_word: HashMap<(String, String), f64>,
+    by_pos_back_len: HashMap<(String, String, usize), BackMatch>,
+    by_pos_back: HashMap<(String, String), BackMatch>,
+    by_back: HashMap<String, BackMatch>,
+}
+
+impl SenseScoreLookup {
+    fn insert_max<K: Eq + std::hash::Hash>(map: &mut HashMap<K, f64>, key: K, score: f64) {
+        map.entry(key)
+            .and_modify(|existing| {
+                if score > *existing {
+                    *existing = score;
+                }
+            })
+            .or_insert(score);
+    }
+
+    fn insert_back<K: Eq + std::hash::Hash>(
+        map: &mut HashMap<K, BackMatch>,
+        key: K,
+        word: &str,
+        score: Option<f64>,
+    ) {
+        match map.get_mut(&key) {
+            None => {
+                map.insert(key, BackMatch::Unique(word.to_string(), score));
+            }
+            Some(BackMatch::Unique(existing_word, existing_score)) => {
+                if existing_word == word {
+                    if let Some(s) = score {
+                        if existing_score.is_none_or(|prev| s > prev) {
+                            *existing_score = Some(s);
+                        }
+                    }
+                } else {
+                    *map.get_mut(&key).unwrap() = BackMatch::Ambiguous;
+                }
+            }
+            Some(BackMatch::Ambiguous) => {}
+        }
+    }
+
+    pub fn find(
+        &self,
+        pos_key: &str,
+        trad_word: &str,
+        simp_word: Option<&str>,
+        back_key: Option<&str>,
+    ) -> Option<SenseMatch> {
+        if let Some(&score) = self
+            .by_pos_word
+            .get(&(pos_key.to_string(), trad_word.to_string()))
+        {
+            return Some(SenseMatch {
+                score,
+                via_back: false,
+            });
+        }
+        if let Some(simp) = simp_word.filter(|&s| s != trad_word) {
+            if let Some(&score) = self
+                .by_pos_word
+                .get(&(pos_key.to_string(), simp.to_string()))
+            {
+                return Some(SenseMatch {
+                    score,
+                    via_back: false,
+                });
+            }
+        }
+        if let Some(bk) = back_key.filter(|k| !k.is_empty()) {
+            let char_len = trad_word.chars().count();
+            if let Some(m) =
+                self.by_pos_back_len
+                    .get(&(pos_key.to_string(), bk.to_string(), char_len))
+            {
+                return match m {
+                    BackMatch::Unique(_, Some(score)) => Some(SenseMatch {
+                        score: *score,
+                        via_back: true,
+                    }),
+                    _ => None,
+                };
+            }
+            if let Some(m) = self.by_pos_back.get(&(pos_key.to_string(), bk.to_string())) {
+                return match m {
+                    BackMatch::Unique(_, Some(score)) => Some(SenseMatch {
+                        score: *score,
+                        via_back: true,
+                    }),
+                    _ => None,
+                };
+            }
+            if let Some(m) = self.by_back.get(bk) {
+                return match m {
+                    BackMatch::Unique(_, Some(score)) => Some(SenseMatch {
+                        score: *score,
+                        via_back: true,
+                    }),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+}
+
+/// Extracts `parts[3]` sense scores from a Google `translate_a/single` (`tl=zh-CN&dt=bd`) JSON response.
+pub fn parse_google_sense_scores(json_str: &str) -> SenseScoreLookup {
+    let mut lookup = SenseScoreLookup::default();
+    let Ok(root) = serde_json::from_str::<Value>(json_str) else {
+        return lookup;
+    };
+    let Some(groups) = root
+        .as_array()
+        .and_then(|arr| arr.get(1))
+        .and_then(Value::as_array)
+    else {
+        return lookup;
+    };
+
+    for group in groups {
+        let Some(group_arr) = group.as_array() else {
+            continue;
+        };
+        let pos_key = group_arr
+            .first()
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let Some(entries) = group_arr.get(2).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(parts) = entry.as_array() else {
+                continue;
+            };
+            let Some(word) = parts.first().and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if word.is_empty() {
+                continue;
+            }
+            let score = parts
+                .get(3)
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite() && *s > 0.0);
+
+            if let Some(s) = score {
+                SenseScoreLookup::insert_max(
+                    &mut lookup.by_pos_word,
+                    (pos_key.clone(), word.to_string()),
+                    s,
+                );
+            }
+            if let Some(bk) = normalized_back_key(parts.get(1)) {
+                let char_len = word.chars().count();
+                SenseScoreLookup::insert_back(
+                    &mut lookup.by_pos_back_len,
+                    (pos_key.clone(), bk.clone(), char_len),
+                    word,
+                    score,
+                );
+                SenseScoreLookup::insert_back(
+                    &mut lookup.by_pos_back,
+                    (pos_key.clone(), bk.clone()),
+                    word,
+                    score,
+                );
+                SenseScoreLookup::insert_back(&mut lookup.by_back, bk, word, score);
+            }
+        }
+    }
+
+    lookup
+}
+
 /// Parses Google Translate `translate_a/single` (`dt=t&dt=bd`) JSON response.
+#[allow(dead_code)]
 pub fn parse_google_response(json_str: &str, query: &str) -> Result<Vec<Candidate>, String> {
+    parse_google_response_with_scores(json_str, query, None, None, None)
+}
+
+/// Parses Google Translate `translate_a/single` (`dt=t&dt=bd`) JSON response, merging `dt=t`
+/// primary translation with `dt=bd` metadata/scores and optionally backfilling `parts[3]`
+/// sense scores from a companion `tl=zh-CN` response.
+pub fn parse_google_response_with_scores(
+    json_str: &str,
+    query: &str,
+    cn_scores: Option<&SenseScoreLookup>,
+    trad_to_simp: Option<&(dyn Fn(&str) -> Option<String> + Sync)>,
+    zh_freq: Option<&ZhFreqTable>,
+) -> Result<Vec<Candidate>, String> {
     let root: Value =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid Google JSON: {e}"))?;
     let arr = root
         .as_array()
         .ok_or_else(|| "Google JSON root is not an array".to_string())?;
 
+    let direction = detect_direction(query);
+    let collect_limit = match direction {
+        TranslationDirection::ZhToEn => MAX_ONLINE_ZH_TO_EN_RESULTS,
+        TranslationDirection::EnToZh => MAX_GOOGLE_COLLECT_BEFORE_SORT,
+    };
+
     let mut results = Vec::new();
-    let mut seen_text = HashSet::new();
+    let mut seen_index: HashMap<String, usize> = HashMap::new();
+    let mut has_primary = false;
 
     // json[0]: primary translation segments (dt=t)
     if let Some(segments) = arr.first().and_then(Value::as_array) {
@@ -328,7 +619,9 @@ pub fn parse_google_response(json_str: &str, query: &str) -> Result<Vec<Candidat
             }
         }
         let primary = joined.trim();
-        if !primary.is_empty() && seen_text.insert(primary.to_lowercase()) {
+        if !primary.is_empty() {
+            let key = primary.to_lowercase();
+            seen_index.insert(key, results.len());
             results.push(Candidate {
                 text: primary.to_string(),
                 source_text: query.to_string(),
@@ -337,61 +630,154 @@ pub fn parse_google_response(json_str: &str, query: &str) -> Result<Vec<Candidat
                 note: None,
                 freq_score: None,
                 freq_label: None,
+                freq_kind: None,
                 match_tier: 0,
             });
+            has_primary = true;
         }
     }
 
     // json[1]: dictionary POS synonym groups (dt=bd)
     if let Some(groups) = arr.get(1).and_then(Value::as_array) {
         for group in groups {
-            if results.len() >= MAX_ONLINE_RESULTS {
-                break;
-            }
             let Some(group_arr) = group.as_array() else {
                 continue;
             };
             let pos_raw = group_arr.first().and_then(Value::as_str).unwrap_or("");
+            let pos_key = pos_raw.trim().to_ascii_lowercase();
             let pos_label = localize_pos(pos_raw);
 
-            let back_trans_map = extract_back_translations(group_arr.get(2));
+            let detail_map = extract_bd_details(group_arr.get(2));
 
-            let Some(words) = group_arr.get(1).and_then(Value::as_array) else {
+            let word_list: Vec<&str> = if let Some(words) = group_arr.get(1).and_then(Value::as_array) {
+                words
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else if let Some(entries) = group_arr.get(2).and_then(Value::as_array) {
+                entries
+                    .iter()
+                    .filter_map(|e| e.as_array().and_then(|p| p.first()).and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            } else {
                 continue;
             };
-            for word_val in words {
-                if results.len() >= MAX_ONLINE_RESULTS {
-                    break;
-                }
-                let Some(word) = word_val.as_str().map(str::trim) else {
-                    continue;
+
+            for word in word_list {
+                let detail = detail_map.get(word);
+                let note = detail.and_then(|d| d.note.clone());
+                let mapped_score = if direction == TranslationDirection::EnToZh {
+                    let raw = detail.and_then(|d| d.sense_score).or_else(|| {
+                        let lookup = cn_scores?;
+                        let simp = trad_to_simp.and_then(|f| f(word));
+                        let hit = lookup.find(
+                            &pos_key,
+                            word,
+                            simp.as_deref(),
+                            detail.and_then(|d| d.back_key.as_deref()),
+                        )?;
+                        if hit.via_back {
+                            if let Some(zf) = zh_freq {
+                                if zf.phrase_zipf_x10(word) < VIA_BACK_MIN_ZH_FREQ {
+                                    return None;
+                                }
+                            }
+                        }
+                        Some(hit.score)
+                    });
+                    raw.and_then(map_google_sense_score)
+                } else {
+                    None
                 };
-                if word.is_empty() {
-                    continue;
-                }
+
                 let key = word.to_lowercase();
-                if !seen_text.insert(key) {
+                if let Some(&existing_idx) = seen_index.get(&key) {
+                    // Merge metadata/scores into the existing entry (e.g. dt=t primary or earlier POS).
+                    let existing = &mut results[existing_idx];
+                    let score_improved = mapped_score
+                        .is_some_and(|s| s > existing.freq_score.unwrap_or(0));
+                    if (existing.note.is_none() || score_improved) && note.is_some() {
+                        existing.note = note;
+                    }
+                    if let Some(score) = mapped_score {
+                        if score > existing.freq_score.unwrap_or(0) {
+                            existing.freq_score = Some(score);
+                            existing.freq_label = freq_label(score);
+                            existing.freq_kind = Some("zh_sense");
+                            if existing.pos.as_deref() != Some("線上翻譯") {
+                                existing.pos = Some(pos_label.clone());
+                            }
+                        }
+                    }
                     continue;
                 }
-                let note = back_trans_map.get(word).cloned();
+
+                if results.len() >= collect_limit {
+                    continue;
+                }
+
+                seen_index.insert(key, results.len());
                 results.push(Candidate {
                     text: word.to_string(),
                     source_text: query.to_string(),
                     pos: Some(pos_label.clone()),
                     source: "online",
                     note,
-                    freq_score: None,
-                    freq_label: None,
+                    freq_score: mapped_score,
+                    freq_label: mapped_score.and_then(freq_label),
+                    freq_kind: mapped_score.map(|_| "zh_sense"),
                     match_tier: 0,
                 });
             }
         }
     }
 
+    // Guarantee Taiwan-preferred dt=t primary translation stays prominent for En->Zh short queries
+    // (e.g. `computer -> 電腦` vs CN-biased `計算機`, or `present -> 展示` omitted from `dt=bd`).
+    if direction == TranslationDirection::EnToZh && has_primary {
+        let is_short_primary =
+            query.split_whitespace().count() < 3 && results[0].text.chars().count() < 6;
+        if is_short_primary || results[0].freq_score.is_some() {
+            let boosted = results[0]
+                .freq_score
+                .unwrap_or(0)
+                .max(PRIMARY_EN_TO_ZH_MIN_SCORE);
+            results[0].freq_score = Some(boosted);
+            results[0].freq_label = freq_label(boosted);
+            results[0].freq_kind = Some("zh_sense");
+        }
+    }
+
     Ok(results)
 }
 
-fn extract_back_translations(detailed: Option<&Value>) -> HashMap<String, String> {
+struct BdDetail {
+    note: Option<String>,
+    back_key: Option<String>,
+    sense_score: Option<f64>,
+}
+
+fn normalized_back_key(back_val: Option<&Value>) -> Option<String> {
+    let back_arr = back_val.and_then(Value::as_array)?;
+    let mut terms: Vec<String> = back_arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+    terms.sort();
+    terms.dedup();
+    Some(terms.join("\x1f"))
+}
+
+fn extract_bd_details(detailed: Option<&Value>) -> HashMap<String, BdDetail> {
     let mut map = HashMap::new();
     let Some(entries) = detailed.and_then(Value::as_array) else {
         return map;
@@ -403,19 +789,54 @@ fn extract_back_translations(detailed: Option<&Value>) -> HashMap<String, String
         let Some(word) = parts.first().and_then(Value::as_str).map(str::trim) else {
             continue;
         };
-        let Some(back_arr) = parts.get(1).and_then(Value::as_array) else {
+        if word.is_empty() {
             continue;
-        };
-        let syns: Vec<&str> = back_arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .take(3)
-            .collect();
-        if !syns.is_empty() {
-            map.insert(word.to_string(), syns.join("、"));
         }
+        let note = parts.get(1).and_then(Value::as_array).and_then(|back_arr| {
+            let syns: Vec<&str> = back_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(3)
+                .collect();
+            if syns.is_empty() {
+                None
+            } else {
+                Some(syns.join("、"))
+            }
+        });
+        let back_key = normalized_back_key(parts.get(1));
+        let sense_score = parts
+            .get(3)
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite() && *s > 0.0);
+
+        map.entry(word.to_string())
+            .and_modify(|existing: &mut BdDetail| {
+                let better = sense_score.is_some_and(|s| s > existing.sense_score.unwrap_or(0.0));
+                if better {
+                    existing.sense_score = sense_score;
+                    if note.is_some() {
+                        existing.note = note.clone();
+                    }
+                    if back_key.is_some() {
+                        existing.back_key = back_key.clone();
+                    }
+                } else {
+                    if existing.note.is_none() && note.is_some() {
+                        existing.note = note.clone();
+                    }
+                    if existing.back_key.is_none() && back_key.is_some() {
+                        existing.back_key = back_key.clone();
+                    }
+                }
+            })
+            .or_insert(BdDetail {
+                note,
+                back_key,
+                sense_score,
+            });
     }
     map
 }
@@ -477,6 +898,7 @@ pub fn parse_mymemory_response(json_str: &str, query: &str) -> Result<Vec<Candid
                 note: Some("MyMemory".to_string()),
                 freq_score: None,
                 freq_label: None,
+                freq_kind: None,
                 match_tier: 0,
             });
         }
@@ -504,6 +926,7 @@ pub fn parse_mymemory_response(json_str: &str, query: &str) -> Result<Vec<Candid
                 note: Some("MyMemory".to_string()),
                 freq_score: None,
                 freq_label: None,
+                freq_kind: None,
                 match_tier: 0,
             });
         }
@@ -623,9 +1046,298 @@ mod tests {
         assert_eq!(res[0].text, "電腦");
         assert_eq!(res[0].source_text, "computer");
         assert_eq!(res[0].pos.as_deref(), Some("線上翻譯"));
+        assert_eq!(res[0].note.as_deref(), Some("computer、PC"));
+        assert_eq!(res[0].freq_score, Some(70));
+        assert_eq!(res[0].freq_label, Some("極常用"));
+        assert_eq!(res[0].freq_kind, Some("zh_sense"));
         assert_eq!(res[1].text, "計算機");
         assert_eq!(res[1].pos.as_deref(), Some("名詞"));
         assert_eq!(res[1].note.as_deref(), Some("calculator、computer"));
+        assert_eq!(res[1].freq_score, Some(60));
+        assert_eq!(res[1].freq_label, Some("極常用"));
+        assert_eq!(res[1].freq_kind, Some("zh_sense"));
+    }
+
+    #[test]
+    fn maps_google_sense_scores_across_orders_of_magnitude() {
+        assert_eq!(map_google_sense_score(0.0), None);
+        assert_eq!(map_google_sense_score(-0.5), None);
+        assert_eq!(map_google_sense_score(f64::NAN), None);
+
+        assert_eq!(map_google_sense_score(0.7091), Some(64)); // 極常用
+        assert_eq!(map_google_sense_score(0.032), Some(50)); // 極常用 threshold
+        assert_eq!(map_google_sense_score(0.012), Some(46)); // 常用
+        assert_eq!(map_google_sense_score(0.0028), Some(39)); // 一般
+        assert_eq!(map_google_sense_score(0.00026), Some(29)); // 罕見
+        assert_eq!(map_google_sense_score(1.3e-7), Some(1)); // clamped at 1
+    }
+
+    #[test]
+    fn merges_zh_cn_sense_scores_into_zh_tw_entries_without_parts3() {
+        // Real Google tl=zh-TW response omits parts[3] and sorts alphabetically by pinyin
+        let tw_json = r#"[
+            [["銀行", "bank", null, null, 10]],
+            [
+                [
+                    "noun",
+                    ["岸", "濱", "銀行", "渚"],
+                    [
+                        ["岸", ["bank", "shore", "coast"]],
+                        ["濱", ["bank", "shore"]],
+                        ["銀行", ["bank"]],
+                        ["渚", ["islet", "bank"]]
+                    ]
+                ],
+                [
+                    "verb",
+                    ["存錢"],
+                    [
+                        ["存錢", ["deposit", "bank"]]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+
+        // Companion tl=zh-CN response provides parts[3] sense weights
+        let cn_json = r#"[
+            null,
+            [
+                [
+                    "noun",
+                    ["银行", "岸", "滨", "渚"],
+                    [
+                        ["银行", ["bank"], null, 0.588],
+                        ["岸", ["shore", "bank", "coast"], null, 0.0028],
+                        ["滨", ["bank", "shore"], null, 0.00026],
+                        ["渚", ["bank", "islet"], null, 0.00014]
+                    ]
+                ],
+                [
+                    "verb",
+                    ["存钱"],
+                    [
+                        ["存钱", ["bank", "deposit"], null, 0.015]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+
+        let cn_scores = parse_google_sense_scores(cn_json);
+        let trad_to_simp = |t: &str| -> Option<String> {
+            match t {
+                "銀行" => Some("银行".to_string()),
+                "濱" => Some("滨".to_string()),
+                "存錢" => Some("存钱".to_string()),
+                _ => None,
+            }
+        };
+
+        let res = parse_google_response_with_scores(
+            tw_json,
+            "bank",
+            Some(&cn_scores),
+            Some(&trad_to_simp),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.len(), 5);
+        // Primary dt=t merged with dt=bd note & floored to 70
+        assert_eq!(res[0].text, "銀行");
+        assert_eq!(res[0].note.as_deref(), Some("bank"));
+        assert_eq!(res[0].freq_score, Some(70));
+        assert_eq!(res[0].freq_kind, Some("zh_sense"));
+
+        let by_text = |w: &str| res.iter().find(|c| c.text == w).unwrap();
+        assert_eq!(by_text("岸").freq_score, Some(39));
+        assert_eq!(by_text("岸").freq_label, Some("一般"));
+        assert_eq!(by_text("濱").freq_score, Some(29));
+        assert_eq!(by_text("濱").freq_label, Some("罕見"));
+        assert_eq!(by_text("渚").freq_score, Some(26));
+        assert_eq!(by_text("存錢").freq_score, Some(47));
+        assert_eq!(by_text("存錢").freq_label, Some("常用"));
+    }
+
+    #[test]
+    fn prevents_back_key_collision_and_gates_rare_words_for_apple_screen_spring() {
+        let zh_freq = ZhFreqTable::from_tsv_reader(
+            "蘋果\t54\n螢幕\t51\n彈簧\t44\n記憶\t52\n蘋\t18\n".as_bytes(),
+        )
+        .unwrap();
+
+        // 1) apple: `蘋` must NEVER borrow `蘋果`'s score (0.7091 -> 64)
+        let apple_tw = r#"[
+            [["蘋果", "apple", null, null, 10]],
+            [
+                [
+                    "noun",
+                    ["蘋果", "蘋"],
+                    [
+                        ["蘋果", ["apple"]],
+                        ["蘋", ["apple"]]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        let apple_cn = r#"[
+            null,
+            [
+                [
+                    "noun",
+                    ["苹果"],
+                    [
+                        ["苹果", ["apple"], null, 0.7091]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        let apple_scores = parse_google_sense_scores(apple_cn);
+        let simp_apple = |t: &str| match t {
+            "蘋果" => Some("苹果".to_string()),
+            "蘋" => Some("苹".to_string()),
+            _ => None,
+        };
+        let apple_res = parse_google_response_with_scores(
+            apple_tw,
+            "apple",
+            Some(&apple_scores),
+            Some(&simp_apple),
+            Some(&zh_freq),
+        )
+        .unwrap();
+        let apple_main = apple_res.iter().find(|c| c.text == "蘋果").unwrap();
+        let apple_rare = apple_res.iter().find(|c| c.text == "蘋").unwrap();
+        assert_eq!(apple_main.freq_kind, Some("zh_sense"));
+        assert!(apple_main.freq_score.unwrap() >= 64);
+        assert_eq!(
+            apple_rare.freq_score, None,
+            "rare `蘋` must not borrow `蘋果`'s zh_sense score"
+        );
+        assert_eq!(apple_rare.freq_kind, None);
+
+        // 2) screen: `幔賬` must NEVER borrow `屏幕`'s score (even if `屏幕` is unique or collided)
+        let screen_tw = r#"[
+            [["螢幕", "screen", null, null, 10]],
+            [
+                [
+                    "noun",
+                    ["螢幕", "幔賬"],
+                    [
+                        ["螢幕", ["screen"]],
+                        ["幔賬", ["screen"]]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        // 2a) Unique in zh-CN: `螢幕` passes ZhFreqTable gate (>= 28), `幔賬` (< 28) is revoked!
+        let screen_cn_unique = r#"[
+            null,
+            [
+                [
+                    "noun",
+                    ["屏幕"],
+                    [
+                        ["屏幕", ["screen"], null, 0.9]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        let screen_scores_unique = parse_google_sense_scores(screen_cn_unique);
+        let screen_res_unique = parse_google_response_with_scores(
+            screen_tw,
+            "screen",
+            Some(&screen_scores_unique),
+            None,
+            Some(&zh_freq),
+        )
+        .unwrap();
+        assert_eq!(
+            screen_res_unique.iter().find(|c| c.text == "幔賬").unwrap().freq_score,
+            None,
+            "rare `幔賬` must be blocked by ZhFreqTable gate on via_back match"
+        );
+        assert!(
+            screen_res_unique.iter().find(|c| c.text == "螢幕").unwrap().freq_score.unwrap() >= 65
+        );
+
+        // 2b) Multiple CN words share back_key `screen`: Ambiguous blocks `幔賬` even without ZhFreqTable!
+        let screen_cn_ambig = r#"[
+            null,
+            [
+                [
+                    "noun",
+                    ["屏幕", "银幕"],
+                    [
+                        ["屏幕", ["screen"], null, 0.9],
+                        ["银幕", ["screen"], null, 0.05]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        let screen_scores_ambig = parse_google_sense_scores(screen_cn_ambig);
+        assert_eq!(
+            screen_scores_ambig.find("noun", "幔賬", None, Some("screen")),
+            None,
+            "collided back_key must be marked Ambiguous and return None"
+        );
+
+        // 3) spring: `彈黃` must NEVER borrow `彈簧`'s score while `彈簧` matches directly via trad->simp
+        let spring_tw = r#"[
+            [["春天", "spring", null, null, 10]],
+            [
+                [
+                    "noun",
+                    ["彈簧", "彈黃"],
+                    [
+                        ["彈簧", ["spring"]],
+                        ["彈黃", ["spring"]]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        let spring_cn = r#"[
+            null,
+            [
+                [
+                    "noun",
+                    ["弹簧"],
+                    [
+                        ["弹簧", ["spring"], null, 0.4]
+                    ]
+                ]
+            ],
+            "en"
+        ]"#;
+        let spring_scores = parse_google_sense_scores(spring_cn);
+        let simp_spring = |t: &str| match t {
+            "彈簧" => Some("弹簧".to_string()),
+            "彈黃" => Some("弹黄".to_string()),
+            _ => None,
+        };
+        let spring_res = parse_google_response_with_scores(
+            spring_tw,
+            "spring",
+            Some(&spring_scores),
+            Some(&simp_spring),
+            Some(&zh_freq),
+        )
+        .unwrap();
+        let spring_good = spring_res.iter().find(|c| c.text == "彈簧").unwrap();
+        let spring_typo = spring_res.iter().find(|c| c.text == "彈黃").unwrap();
+        assert_eq!(spring_good.freq_score, Some(61));
+        assert_eq!(spring_good.freq_kind, Some("zh_sense"));
+        assert_eq!(
+            spring_typo.freq_score, None,
+            "typo `彈黃` must not borrow `彈簧`'s score"
+        );
     }
 
     #[test]
@@ -681,6 +1393,7 @@ mod tests {
                 note: None,
                 freq_score: None,
                 freq_label: None,
+                freq_kind: None,
                 match_tier: 0,
             }]
         };

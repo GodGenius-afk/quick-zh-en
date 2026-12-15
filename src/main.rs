@@ -129,15 +129,21 @@ fn main() {
                 ..
             } if popup.window_id() == Some(window_id) => match win_event {
                 WindowEvent::Focused(false) => {
-                    if !popup.recently_shown(180) {
+                    if !popup.recently_shown(180) && !popup.is_dragging_or_recently_dragged(300) {
                         popup.hide(false);
                     }
+                }
+                WindowEvent::Moved(_) => {
+                    popup.on_window_moved();
                 }
                 WindowEvent::CloseRequested => {
                     popup.hide(false);
                 }
                 _ => {}
             },
+            Event::MainEventsCleared => {
+                popup.poll_drag_end();
+            }
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::TogglePopup => {
                     if popup.is_visible() {
@@ -150,7 +156,10 @@ fn main() {
                     let _ = popup.show_or_create(event_loop, &config, open_settings);
                 }
                 UserEvent::IdleTick => {
-                    popup.unload_if_idle(config.idle_unload_secs);
+                    if popup.unload_if_idle(config.idle_unload_secs) {
+                        translator.unload_lazy_dicts();
+                        paste::trim_process_memory();
+                    }
                 }
                 UserEvent::DictLoaded => {}
                 UserEvent::OnlineResult { id, results, error } => {
@@ -293,6 +302,9 @@ fn main() {
                     }
                     IpcRequest::OpenSettings => {
                         let _ = popup.show_or_create(event_loop, &config, true);
+                    }
+                    IpcRequest::StartDrag => {
+                        popup.start_drag();
                     }
                 },
             },

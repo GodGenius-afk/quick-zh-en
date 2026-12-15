@@ -1,17 +1,26 @@
 ﻿#ifndef TargetArch
   #define TargetArch "universal"
 #endif
+#ifndef AppVersion
+  #define AppVersion "26_1215_2"
+#endif
+#ifndef OutputDir
+  #define OutputDir "..\release\" + AppVersion
+#endif
+#ifndef IncludeWebView2Dll
+  #define IncludeWebView2Dll "0"
+#endif
 
 #if TargetArch == "universal"
-  #define OutputName "QuickZhEn-Setup-0.1.0-Universal"
+  #define OutputName "QuickZhEn-Setup-" + AppVersion + "-Universal"
   #define ArchAllowed "x64compatible arm64"
   #define Arch64Mode "x64compatible arm64"
 #elif TargetArch == "x64"
-  #define OutputName "QuickZhEn-Setup-0.1.0-x64"
+  #define OutputName "QuickZhEn-Setup-" + AppVersion + "-x64"
   #define ArchAllowed "x64compatible"
   #define Arch64Mode "x64compatible"
 #elif TargetArch == "arm64"
-  #define OutputName "QuickZhEn-Setup-0.1.0-arm64"
+  #define OutputName "QuickZhEn-Setup-" + AppVersion + "-arm64"
   #define ArchAllowed "arm64"
   #define Arch64Mode "arm64"
 #else
@@ -21,8 +30,8 @@
 [Setup]
 AppId={{9C8E4A6D-7F2B-4B9E-8C5D-3E1F0A9B8D7E}
 AppName=QuickZhEn 快捷雙向中英翻譯
-AppVersion=0.1.0
-AppVerName=QuickZhEn 0.1.0
+AppVersion={#AppVersion}
+AppVerName=QuickZhEn {#AppVersion}
 AppPublisher=QuickZhEn
 DefaultDirName={localappdata}\Programs\QuickZhEn
 PrivilegesRequired=lowest
@@ -33,7 +42,7 @@ SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\app.ico
-OutputDir=..\release
+OutputDir={#OutputDir}
 OutputBaseFilename={#OutputName}
 ArchitecturesAllowed={#ArchAllowed}
 ArchitecturesInstallIn64BitMode={#Arch64Mode}
@@ -49,18 +58,31 @@ Name: "autostart"; Description: "登入 Windows 時自動啟動 QuickZhEn（背�
 [Files]
 #if TargetArch == "universal"
 Source: "..\dist-arm64\quick-zh-en.exe"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion
+  #if IncludeWebView2Dll == "1"
 Source: "..\dist-arm64\WebView2Loader.dll"; DestDir: "{app}"; Check: IsArm64; Flags: ignoreversion
+  #endif
 Source: "..\dist\quick-zh-en.exe"; DestDir: "{app}"; Check: not IsArm64; Flags: ignoreversion
+  #if IncludeWebView2Dll == "1"
 Source: "..\dist\WebView2Loader.dll"; DestDir: "{app}"; Check: not IsArm64; Flags: ignoreversion
+  #endif
 #elif TargetArch == "x64"
 Source: "..\dist\quick-zh-en.exe"; DestDir: "{app}"; Flags: ignoreversion
+  #if IncludeWebView2Dll == "1"
 Source: "..\dist\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+  #endif
 #elif TargetArch == "arm64"
 Source: "..\dist-arm64\quick-zh-en.exe"; DestDir: "{app}"; Flags: ignoreversion
+  #if IncludeWebView2Dll == "1"
 Source: "..\dist-arm64\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+  #endif
 #endif
 Source: "..\assets\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+#if IncludeWebView2Dll == "0"
+[InstallDelete]
+Type: files; Name: "{app}\WebView2Loader.dll"
+#endif
 
 [Icons]
 Name: "{autoprograms}\QuickZhEn"; Filename: "{app}\quick-zh-en.exe"; IconFilename: "{app}\app.ico"

@@ -8,12 +8,17 @@ use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder, WindowId};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, POINT,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, VK_LBUTTON,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, PostMessageW, HTCAPTION, WM_NCLBUTTONDOWN,
+};
 use wry::{MemoryUsageLevel, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use crate::config::Config;
@@ -38,7 +43,7 @@ extern "system" {
 }
 
 /// Incoming IPC messages sent from `ui/index.html` via `window.ipc.postMessage(...)`.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, PartialEq, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Query { id: u64, text: String },
@@ -47,6 +52,7 @@ pub enum IpcRequest {
     Resize { height: f64 },
     SaveConfig { config: Config },
     OpenSettings,
+    StartDrag,
 }
 
 /// Custom event loop messages dispatched on the `tao` event loop.
@@ -91,8 +97,10 @@ struct ActivePopup {
     window: Window,
     _web_context: WebContext,
     visible: bool,
+    dragging: bool,
     last_shown_at: Option<Instant>,
     last_hidden_at: Option<Instant>,
+    last_drag_at: Option<Instant>,
 }
 
 /// Lazy-allocated Spotlight-style popup window hosting WebView2 (`None` until first open).
@@ -155,13 +163,16 @@ impl PopupWindow {
         }
 
         if let Some(active) = &mut self.active {
-            position_on_cursor_monitor(&active.window);
+            if !already_visible {
+                position_on_cursor_monitor(&active.window);
+            }
             let _ = active
                 .webview
                 .set_memory_usage_level(MemoryUsageLevel::Normal);
             active.window.set_visible(true);
             let _ = active.webview.set_visible(true);
             active.visible = true;
+            active.dragging = false;
             active.last_shown_at = Some(Instant::now());
             active.last_hidden_at = None;
             focus_popup(&active.window, &active.webview);
@@ -180,6 +191,7 @@ impl PopupWindow {
             active.window.set_visible(false);
             let _ = active.webview.set_memory_usage_level(MemoryUsageLevel::Low);
             active.visible = false;
+            active.dragging = false;
             active.last_hidden_at = Some(Instant::now());
         }
         if restore_focus && self.prev_hwnd != 0 {
@@ -230,6 +242,73 @@ impl PopupWindow {
             .as_ref()
             .and_then(|a| a.last_shown_at)
             .is_some_and(|t| t.elapsed() < Duration::from_millis(ms))
+    }
+
+    /// Initiates native Windows window dragging via `ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)`.
+    /// Protected against accidental focus-loss hiding during and immediately after the drag loop.
+    pub fn start_drag(&mut self) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if !active.visible {
+            return;
+        }
+        // Only enter the native OS drag loop if the left mouse button is still physically held down;
+        // avoids hanging in a modal move loop on a rapid click-release before IPC delivery.
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if !lbutton_down {
+            return;
+        }
+
+        active.dragging = true;
+        active.last_drag_at = Some(Instant::now());
+
+        let hwnd = active.window.hwnd() as HWND;
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut pt);
+            let lparam =
+                (((pt.y as i16 as u16 as u32) << 16) | (pt.x as i16 as u16 as u32)) as isize;
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, lparam);
+        }
+    }
+
+    /// Refreshes the active drag timestamp while the user moves the popup window.
+    pub fn on_window_moved(&mut self) {
+        if let Some(active) = &mut self.active {
+            if active.dragging {
+                active.last_drag_at = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Detects completion of the native OS drag loop once the left mouse button is released,
+    /// clears the dragging flag with a post-drag grace timestamp, and restores WebView2 focus.
+    pub fn poll_drag_end(&mut self) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        if !active.dragging {
+            return;
+        }
+        let lbutton_down = unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 };
+        if !lbutton_down {
+            active.dragging = false;
+            active.last_drag_at = Some(Instant::now());
+            if active.visible {
+                focus_popup(&active.window, &active.webview);
+            }
+        }
+    }
+
+    /// Returns `true` while dragging or within `grace_ms` after drag ends (prevents blur auto-hide).
+    pub fn is_dragging_or_recently_dragged(&self, grace_ms: u64) -> bool {
+        self.active.as_ref().is_some_and(|a| {
+            a.dragging
+                || a.last_drag_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(grace_ms))
+        })
     }
 
     /// Returns the last captured foreground `HWND` from before the popup was shown.
@@ -313,8 +392,10 @@ fn create_active_popup(
         window,
         _web_context: web_context,
         visible: false,
+        dragging: false,
         last_shown_at: None,
         last_hidden_at: None,
+        last_drag_at: None,
     })
 }
 
@@ -346,4 +427,35 @@ fn focus_popup(window: &Window, webview: &WebView) {
     restore_foreground_window(window.hwnd());
     window.set_focus();
     let _ = webview.focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_start_drag_ipc_request() {
+        let req: IpcRequest = serde_json::from_str(r#"{"type":"start_drag"}"#).unwrap();
+        assert_eq!(req, IpcRequest::StartDrag);
+    }
+
+    #[test]
+    fn deserializes_other_ipc_requests_without_regression() {
+        let query: IpcRequest =
+            serde_json::from_str(r#"{"type":"query","id":7,"text":"bank"}"#).unwrap();
+        assert_eq!(
+            query,
+            IpcRequest::Query {
+                id: 7,
+                text: "bank".to_string()
+            }
+        );
+
+        let dismiss: IpcRequest = serde_json::from_str(r#"{"type":"dismiss"}"#).unwrap();
+        assert_eq!(dismiss, IpcRequest::Dismiss);
+
+        let open_settings: IpcRequest =
+            serde_json::from_str(r#"{"type":"open_settings"}"#).unwrap();
+        assert_eq!(open_settings, IpcRequest::OpenSettings);
+    }
 }
