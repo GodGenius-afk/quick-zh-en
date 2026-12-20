@@ -22,9 +22,10 @@
   - 預設全域快捷鍵 `Alt + Space`（可在設定自訂）於滑鼠所在螢幕置中喚出。
   - 前端嚴格監聽 `compositionstart/end` 與 `e.isComposing || e.keyCode === 229`，**微軟注音選字按 `Enter` 絕不誤觸送出**。
   - `↑` / `↓` 選詞、`Enter`（或 `Alt + 1~9`）複製並自動切回原前景視窗貼上（`SendInput Ctrl+V`）、`Ctrl + Enter` 僅複製、`Esc` 或點擊其他軟體關閉。
-- **左上角專屬拖曳把手 & 原生 Win32 失焦偵測**：
+- **左上角專屬拖曳把手、圖釘置頂 & 原生 Win32 失焦偵測**：
   - 僅按住介面左上角「四方向箭頭」可自由拖曳視窗位置，不影響輸入框選字或點擊。
-  - 透過 `comctl32` 原生 Win32 Subclass 監聽 `WM_ACTIVATE(WA_INACTIVE)` 與 `WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE`，拖曳後點擊任何其他視窗立刻隱藏、點回輸入框不會誤關。
+  - 右上角內建 **「圖釘」置頂固定按鈕**，開啟後視窗常駐於其他視窗最上層，點擊外部或貼上結果時不自動隱藏（再按一次或按 `Esc` 解除）。
+  - 透過 `comctl32` 原生 Win32 Subclass 監聽 `WM_ACTIVATE(WA_INACTIVE / WA_ACTIVE)` 與 `WM_ENTERSIZEMOVE`/`WM_EXITSIZEMOVE`，拖曳後點擊任何其他視窗立刻隱藏、點回輸入框不會誤關，且置頂時自動追蹤上一個前景視窗方便貼回。
 - **極致記憶體與單檔最佳化（策略 A）**：
   - 開機待機與只查中翻英時不載入 WebView2 與 `EnZhDict`；首次喚出／英翻中才延遲載入。
   - 隱藏超過閒置門檻（預設 `180 秒`）自動銷毀 WebView2 與卸載 `EnZhDict`，並呼叫 `SetProcessWorkingSetSize(-1, -1)` 回收記憶體。
@@ -46,7 +47,7 @@
 
 ## 下載與安裝
 
-請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1215_7`）：
+請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1220_1`）：
 
 - **一般使用者（推薦）**：下載 `QuickZhEn-Setup-<版本>-Universal.exe`（自動偵測 x64 / ARM64、免 UAC 權限、繁體中文精靈介面，覆蓋安裝會自動停止舊程序）。
 - **更新方式（升級舊版）**：**不需先解除安裝**，只要下載並直接執行新版 `Setup.exe`（如 `QuickZhEn-Setup-<版本>-Universal.exe`）即可原地覆蓋更新；安裝程式會自動關閉背景執行中的舊版程式、清除舊版殘留 `WebView2Loader.dll`，並完整保留 `%APPDATA%\quick-zh-en\config.json` 內的既有設定。
@@ -101,7 +102,7 @@
 - 安裝 Visual Studio Build Tools（勾選 **Desktop development with C++**，若需編譯 ARM64 請加選 **MSVC C++ ARM64/ARM64EC build tools**）。
 - *(選用，僅打包安裝檔需要)* 安裝 [Inno Setup 6](https://jrsoftware.org/isinfo.php)。
 
-### 2. 執行單元測試（目前共 66 項）
+### 2. 執行單元測試（目前共 67 項）
 ```powershell
 cargo test
 ```
@@ -118,7 +119,7 @@ cargo build --release --target aarch64-pc-windows-msvc
 ### 4. 一鍵測試、編譯並產出全部安裝包與免安裝 ZIP
 ```powershell
 # 產出 Universal / x64 / arm64 安裝檔與 Portable ZIP 至 release\<版號>\
-powershell -ExecutionPolicy Bypass -File installer\build-installers.ps1 -Version 26_1215_7 -Target all
+powershell -ExecutionPolicy Bypass -File installer\build-installers.ps1 -Version 26_1220_1 -Target all
 ```
 
 ---

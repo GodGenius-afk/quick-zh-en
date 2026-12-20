@@ -138,7 +138,11 @@ fn main() {
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::TogglePopup => {
                     if popup.is_visible() {
-                        popup.hide(true);
+                        if popup.is_pinned() && !popup.is_foreground() {
+                            popup.focus_in_place();
+                        } else {
+                            popup.hide(true);
+                        }
                     } else {
                         let _ = popup.show_or_create(event_loop, &config, false);
                     }
@@ -155,6 +159,9 @@ fn main() {
                 UserEvent::DictLoaded => {}
                 UserEvent::WindowDeactivated => {
                     popup.handle_deactivated();
+                }
+                UserEvent::WindowActivated { prev_hwnd } => {
+                    popup.handle_activated(prev_hwnd);
                 }
                 UserEvent::OnlineResult { id, results, error } => {
                     let payload = serde_json::json!({
@@ -228,7 +235,9 @@ fn main() {
                     }
                     IpcRequest::Select { text, paste } => {
                         let prev_hwnd = popup.last_prev_hwnd();
-                        popup.hide(false);
+                        if !popup.is_pinned() {
+                            popup.hide(false);
+                        }
                         paste::copy_and_paste(&text, prev_hwnd, paste);
                     }
                     IpcRequest::Dismiss => {
@@ -342,6 +351,9 @@ fn main() {
                     }
                     IpcRequest::StartDrag => {
                         popup.start_drag();
+                    }
+                    IpcRequest::SetPinned { pinned } => {
+                        popup.set_pinned(pinned);
                     }
                 },
             },

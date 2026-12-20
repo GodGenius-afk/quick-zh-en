@@ -85,6 +85,7 @@ pub enum IpcRequest {
     TestOnlineProvider { config: Config },
     OpenSettings,
     StartDrag,
+    SetPinned { pinned: bool },
 }
 
 /// Custom event loop messages dispatched on the `tao` event loop.
@@ -107,6 +108,7 @@ pub enum UserEvent {
     IdleTick,
     DictLoaded,
     WindowDeactivated,
+    WindowActivated { prev_hwnd: isize },
 }
 
 /// Acquires the process-wide single-instance mutex.
@@ -171,6 +173,10 @@ unsafe extern "system" fn popup_subclass_proc(
                 let state = (w_param & 0xFFFF) as u32;
                 if state == WA_INACTIVE && !ctx.in_size_move.load(Ordering::Acquire) {
                     let _ = ctx.proxy.send_event(UserEvent::WindowDeactivated);
+                } else if state != WA_INACTIVE && l_param != 0 {
+                    let _ = ctx
+                        .proxy
+                        .send_event(UserEvent::WindowActivated { prev_hwnd: l_param });
                 }
             }
             WM_NCDESTROY => {
@@ -201,6 +207,7 @@ pub struct PopupWindow {
     proxy: EventLoopProxy<UserEvent>,
     active: Option<ActivePopup>,
     prev_hwnd: isize,
+    pinned: bool,
 }
 
 impl PopupWindow {
@@ -210,6 +217,7 @@ impl PopupWindow {
             proxy,
             active: None,
             prev_hwnd: 0,
+            pinned: false,
         }
     }
 
@@ -244,6 +252,7 @@ impl PopupWindow {
         let show_payload = serde_json::json!({
             "openSettings": open_settings,
             "config": config,
+            "pinned": self.pinned,
         })
         .to_string();
 
@@ -276,6 +285,7 @@ impl PopupWindow {
 
     /// Hides the popup without destroying WebView2, optionally restoring focus to `prev_hwnd`.
     pub fn hide(&mut self, restore_focus: bool) {
+        self.pinned = false;
         if let Some(active) = &mut self.active {
             if !active.visible {
                 return;
@@ -363,8 +373,63 @@ impl PopupWindow {
         }
     }
 
+    /// Returns `true` when the popup is currently pinned on top of other windows.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Enables or disables pin-on-top mode (prevents auto-hide on deactivate/select while pinned).
+    pub fn set_pinned(&mut self, pinned: bool) {
+        self.pinned = pinned;
+        if let Some(active) = &self.active {
+            if pinned {
+                active.window.set_always_on_top(true);
+            }
+        }
+    }
+
+    /// Returns `true` when the popup (or its child WebView2) owns the current foreground window.
+    pub fn is_foreground(&self) -> bool {
+        let Some(active) = &self.active else {
+            return false;
+        };
+        let own_hwnd = active.window.hwnd() as HWND;
+        let fg = unsafe { GetForegroundWindow() };
+        is_foreground_owned_by(fg, own_hwnd)
+    }
+
+    /// Brings an already-visible pinned popup back to focus in place without repositioning it.
+    pub fn focus_in_place(&mut self) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        if !active.visible {
+            return;
+        }
+        let own_hwnd = active.window.hwnd() as HWND;
+        let fg = capture_foreground_window();
+        if fg != 0 && !is_foreground_owned_by(fg as HWND, own_hwnd) {
+            self.prev_hwnd = fg;
+        }
+        focus_popup(&active.window, &active.webview);
+        let _ = active
+            .webview
+            .evaluate_script("window.__onFocusInput && window.__onFocusInput();");
+    }
+
+    /// Updates `prev_hwnd` when switching from another app into the popup (useful while pinned).
+    pub fn handle_activated(&mut self, prev_hwnd: isize) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let own_hwnd = active.window.hwnd() as HWND;
+        if prev_hwnd != 0 && !is_foreground_owned_by(prev_hwnd as HWND, own_hwnd) {
+            self.prev_hwnd = prev_hwnd;
+        }
+    }
+
     /// Hides the popup when the top-level window is deactivated to another application,
-    /// ignoring in-flight OS drag moves, initial focus handoff grace, and child WebView2 focus.
+    /// ignoring pinned mode, in-flight OS drag moves, initial focus handoff grace, and child WebView2 focus.
     pub fn handle_deactivated(&mut self) {
         let (visible, in_size_move, own_hwnd) = match &self.active {
             Some(active) => (
@@ -378,7 +443,13 @@ impl PopupWindow {
         let fg = unsafe { GetForegroundWindow() };
         let fg_is_own = is_foreground_owned_by(fg, own_hwnd);
 
-        if should_hide_on_deactivate(visible, in_size_move, recently_shown, fg_is_own) {
+        if should_hide_on_deactivate(
+            visible,
+            self.pinned,
+            in_size_move,
+            recently_shown,
+            fg_is_own,
+        ) {
             self.hide(false);
         }
     }
@@ -498,11 +569,12 @@ fn is_foreground_owned_by(fg: HWND, own_hwnd: HWND) -> bool {
 #[inline]
 fn should_hide_on_deactivate(
     visible: bool,
+    pinned: bool,
     in_size_move: bool,
     recently_shown: bool,
     fg_is_own: bool,
 ) -> bool {
-    visible && !in_size_move && !recently_shown && !fg_is_own
+    visible && !pinned && !in_size_move && !recently_shown && !fg_is_own
 }
 
 fn position_on_cursor_monitor(window: &Window) {
@@ -585,21 +657,35 @@ mod tests {
     }
 
     #[test]
-    fn deactivate_hide_logic_handles_post_drag_and_own_focus_cleanly() {
+    fn deserializes_set_pinned_ipc_request() {
+        let pin_on: IpcRequest =
+            serde_json::from_str(r#"{"type":"set_pinned","pinned":true}"#).unwrap();
+        assert_eq!(pin_on, IpcRequest::SetPinned { pinned: true });
+
+        let pin_off: IpcRequest =
+            serde_json::from_str(r#"{"type":"set_pinned","pinned":false}"#).unwrap();
+        assert_eq!(pin_off, IpcRequest::SetPinned { pinned: false });
+    }
+
+    #[test]
+    fn deactivate_hide_logic_handles_post_drag_pin_and_own_focus_cleanly() {
         // After drag finishes (in_size_move = false) and user clicks another app (fg_is_own = false),
-        // the popup must hide immediately.
-        assert!(should_hide_on_deactivate(true, false, false, false));
+        // an unpinned popup must hide immediately.
+        assert!(should_hide_on_deactivate(true, false, false, false, false));
+
+        // When pinned on top, clicking another app or after drag must NOT hide the popup.
+        assert!(!should_hide_on_deactivate(true, true, false, false, false));
 
         // While actively inside Windows size/move modal drag loop, never hide.
-        assert!(!should_hide_on_deactivate(true, true, false, false));
+        assert!(!should_hide_on_deactivate(true, false, true, false, false));
 
         // Clicking back inside our own popup/WebView2 input keeps foreground owned by popup -> never hide.
-        assert!(!should_hide_on_deactivate(true, false, false, true));
+        assert!(!should_hide_on_deactivate(true, false, false, false, true));
 
         // Initial show focus-handoff grace period protects against transient deactivate.
-        assert!(!should_hide_on_deactivate(true, false, true, false));
+        assert!(!should_hide_on_deactivate(true, false, false, true, false));
 
         // Already hidden popup does nothing.
-        assert!(!should_hide_on_deactivate(false, false, false, false));
+        assert!(!should_hide_on_deactivate(false, false, false, false, false));
     }
 }

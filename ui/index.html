@@ -232,6 +232,44 @@
       color: var(--accent-text);
     }
 
+    .pin-btn {
+      flex-shrink: 0;
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .pin-btn svg {
+      width: 15px;
+      height: 15px;
+      transform: rotate(35deg);
+      transition: transform 0.16s ease;
+    }
+
+    .pin-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .pin-btn.active {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: rgba(251, 191, 36, 0.55);
+      color: #fcd34d;
+    }
+
+    .pin-btn.active svg {
+      transform: rotate(0deg);
+    }
+
     /* Search View */
     .search-view {
       display: flex;
@@ -977,6 +1015,20 @@
         <button id="clearBtn" class="icon-clear" type="button" tabindex="-1" title="清除">✕</button>
         <span id="dirPill" class="dir-pill" title="自動偵測翻譯方向">中 ⇄ 英</span>
         <span id="modePill" class="mode-pill online" title="目前翻譯模式">離線+線上</span>
+        <button
+          id="pinBtn"
+          class="pin-btn"
+          type="button"
+          tabindex="-1"
+          aria-pressed="false"
+          title="釘選於視窗最上層（點擊外部不自動關閉）"
+          aria-label="釘選於視窗最上層"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="17" x2="12" y2="22"></line>
+            <path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"></path>
+          </svg>
+        </button>
         <button id="gearBtn" class="gear-btn" type="button" tabindex="-1" title="設定" aria-label="設定">⚙</button>
       </div>
 
@@ -1163,6 +1215,7 @@
 
       var currentConfig = Object.assign({}, DEFAULT_CONFIG);
       var view = "search"; // "search" | "settings"
+      var isPinned = false;
       var isComposing = false;
       var isRecordingHotkey = false;
       var hotkeyBeforeRecord = DEFAULT_CONFIG.hotkey;
@@ -1179,6 +1232,7 @@
       var lastSentHeight = 0;
       var resizeRaf = 0;
       var feedbackTimer = 0;
+      var pinFeedbackTimer = 0;
 
       var shellEl = document.getElementById("shell");
       var dragHandle = document.getElementById("dragHandle");
@@ -1186,6 +1240,7 @@
       var clearBtn = document.getElementById("clearBtn");
       var dirPill = document.getElementById("dirPill");
       var modePill = document.getElementById("modePill");
+      var pinBtn = document.getElementById("pinBtn");
       var gearBtn = document.getElementById("gearBtn");
       var searchView = document.getElementById("searchView");
       var settingsView = document.getElementById("settingsView");
@@ -1840,6 +1895,43 @@
         updateActiveClassOnly();
       }
 
+      function updatePinButton() {
+        pinBtn.classList.toggle("active", Boolean(isPinned));
+        pinBtn.setAttribute("aria-pressed", isPinned ? "true" : "false");
+        pinBtn.title = isPinned
+          ? "已釘選於最上層（點擊取消釘選）"
+          : "釘選於視窗最上層（點擊外部不自動關閉）";
+      }
+
+      function clearPinFeedback() {
+        if (pinFeedbackTimer) {
+          clearTimeout(pinFeedbackTimer);
+          pinFeedbackTimer = 0;
+        }
+      }
+
+      function showPinFeedback(msg) {
+        clearPinFeedback();
+        statusLeft.className = "status-left";
+        statusLeft.textContent = msg;
+        statusStrip.classList.add("visible");
+        pinFeedbackTimer = setTimeout(function () {
+          pinFeedbackTimer = 0;
+          if (onlinePending) {
+            statusLeft.className = "status-left";
+            statusLeft.innerHTML = '<span class="spinner"></span><span>線上翻譯查詢中...</span>';
+          } else if (onlineError && currentConfig.online_enabled) {
+            statusLeft.className = "status-left error";
+            statusLeft.textContent = "線上翻譯暫時無法使用：" + onlineError;
+          } else if (mergedResults.length > 0) {
+            statusLeft.className = "status-left";
+            statusLeft.textContent = "共 " + mergedResults.length + " 筆結果";
+          } else {
+            statusStrip.classList.remove("visible");
+          }
+        }, 1500);
+      }
+
       function selectItem(index, paste) {
         if (index < 0 || index >= mergedResults.length) return;
         var item = mergedResults[index];
@@ -1850,6 +1942,9 @@
           text: txt,
           paste: Boolean(paste)
         });
+        if (isPinned) {
+          showPinFeedback(paste ? "已複製並貼上（視窗保持置頂）" : "已複製至剪貼簿");
+        }
       }
 
       function dispatchQuery(force) {
@@ -1860,6 +1955,7 @@
         }
         lastQueryText = text;
         activeIndex = 0;
+        clearPinFeedback();
 
         if (!trimmed) {
           activeQueryId = nextQueryId++;
@@ -1954,6 +2050,15 @@
         isComposing = false;
         dispatchQuery(true);
         qEl.focus();
+      });
+
+      pinBtn.addEventListener("click", function () {
+        isPinned = !isPinned;
+        updatePinButton();
+        postIpc({ type: "set_pinned", pinned: isPinned });
+        if (view === "search") {
+          qEl.focus();
+        }
       });
 
       gearBtn.addEventListener("click", function () {
@@ -2204,6 +2309,9 @@
           currentConfig = Object.assign({}, DEFAULT_CONFIG, data.config);
           updateModePill();
         }
+        isPinned = Boolean(data.pinned);
+        updatePinButton();
+        clearPinFeedback();
         isComposing = false;
 
         if (data.openSettings) {
@@ -2216,6 +2324,14 @@
           }
         }
         scheduleResize();
+      };
+
+      window.__onFocusInput = function () {
+        setView("search", false);
+        qEl.focus();
+        if (qEl.value.length > 0) {
+          qEl.select();
+        }
       };
 
       window.__onOfflineResults = function (payload) {

@@ -2,6 +2,14 @@
 
 All notable changes to **QuickZhEn** are documented in this file.
 
+## [26_1220_1] - 2026-12-20
+### Added
+- **Topbar Pin-on-Top Button (圖釘固定最上層)** (`ui/index.html`, `src/window.rs`, `src/main.rs`):
+  - Added a dedicated pushpin toggle button (`#pinBtn`) next to Settings (`⚙`) in the topbar. When pinned (highlighted upright amber pin), QuickZhEn stays floating on top of other windows, does not auto-hide when clicking outside or after dragging, and stays open when selecting/copying/pasting translations (showing brief inline confirmation feedback).
+  - Tracked `WM_ACTIVATE` (`WA_ACTIVE` / `WA_CLICKACTIVE` `lParam`) via Win32 subclassing so switching back from another app into a pinned window updates the target `prev_hwnd` for reliable auto-paste.
+  - Updated global hotkey toggle behavior while pinned: pressing `Alt+Space` when unfocused brings focus back to the input box in place without moving or closing the popup; pressing it while focused (or pressing `Esc` / unpinning) closes the window cleanly.
+  - Added `IpcRequest::SetPinned` unit tests and `should_hide_on_deactivate` pinned-state assertions (`67` total unit tests passing).
+
 ## [26_1215_7] - 2026-12-15
 ### Changed
 - **Updated Default & Quick-Select Gemini Models to `gemini-3.8-flash` + Gemini 4 Lineup** (`src/translator/online.rs`, `src/config.rs`, `ui/index.html`):
