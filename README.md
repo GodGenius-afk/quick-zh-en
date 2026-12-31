@@ -47,7 +47,7 @@
 
 ## 下載與安裝
 
-請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1220_1`）：
+請前往本專案的 **[GitHub Releases](https://github.com/GodGenius-afk/quick-zh-en/releases)** 下載最新發行版（目前為 `v26_1231_1`）：
 
 - **一般使用者（推薦）**：下載 `QuickZhEn-Setup-<版本>-Universal.exe`（自動偵測 x64 / ARM64、免 UAC 權限、繁體中文精靈介面，覆蓋安裝會自動停止舊程序）。
 - **更新方式（升級舊版）**：**不需先解除安裝**，只要下載並直接執行新版 `Setup.exe`（如 `QuickZhEn-Setup-<版本>-Universal.exe`）即可原地覆蓋更新；安裝程式會自動關閉背景執行中的舊版程式、清除舊版殘留 `WebView2Loader.dll`，並完整保留 `%APPDATA%\quick-zh-en\config.json` 內的既有設定。

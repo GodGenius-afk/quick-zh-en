@@ -2,6 +2,15 @@
 
 All notable changes to **QuickZhEn** are documented in this file.
 
+## [26_1231_1] - 2026-12-31
+### Fixed
+- **Explicit Shutdown Message Handling on Popup Window** (`src/window.rs`):
+  - Handled `WM_QUERYENDSESSION` (returning `1`) and `WM_ENDSESSION` (`w_param != 0` → `std::process::exit(0)`) directly in `popup_subclass_proc` via `should_exit_on_end_session` so an open or pinned popup exits immediately during Windows shutdown/restart instead of falling through while `WM_CLOSE` only hides the window.
+  - Added unit test `end_session_shutdown_helper_only_exits_when_ending_true` (`68` total unit tests passing).
+### Added
+- **Embedded Windows `VERSIONINFO` & Application Icon Resource** (`build.rs`):
+  - Added host-architecture Windows SDK `rc.exe` lookup (`find_rc_exe`) and UTF-16 LE resource compilation (`compile_windows_resources`) embedding `assets/app.ico` and `VERSIONINFO` (`ProductName`, `FileDescription`, `CompanyName`, `InternalName`, `OriginalFilename`, `FileVersion`, `ProductVersion`) into `quick-zh-en.exe` so Windows displays proper product identity in Task Manager, File Explorer, and shutdown prompts.
+
 ## [26_1220_1] - 2026-12-20
 ### Added
 - **Topbar Pin-on-Top Button (圖釘固定最上層)** (`ui/index.html`, `src/window.rs`, `src/main.rs`):

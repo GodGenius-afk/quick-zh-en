@@ -21,7 +21,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, PostMessageW, GA_ROOT, HTCAPTION, WA_INACTIVE,
-    WM_ACTIVATE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
+    WM_ACTIVATE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WM_NCLBUTTONDOWN,
+    WM_QUERYENDSESSION,
 };
 use wry::{MemoryUsageLevel, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
@@ -160,6 +161,15 @@ unsafe extern "system" fn popup_subclass_proc(
     u_id_subclass: usize,
     dw_ref_data: usize,
 ) -> isize {
+    if u_msg == WM_QUERYENDSESSION {
+        return 1;
+    }
+    if u_msg == WM_ENDSESSION {
+        if should_exit_on_end_session(u_msg, w_param) {
+            std::process::exit(0);
+        }
+        return 0;
+    }
     if dw_ref_data != 0 {
         let ctx = &*(dw_ref_data as *const SubclassContext);
         match u_msg {
@@ -567,6 +577,11 @@ fn is_foreground_owned_by(fg: HWND, own_hwnd: HWND) -> bool {
 }
 
 #[inline]
+fn should_exit_on_end_session(u_msg: u32, w_param: usize) -> bool {
+    u_msg == WM_ENDSESSION && w_param != 0
+}
+
+#[inline]
 fn should_hide_on_deactivate(
     visible: bool,
     pinned: bool,
@@ -687,5 +702,12 @@ mod tests {
 
         // Already hidden popup does nothing.
         assert!(!should_hide_on_deactivate(false, false, false, false, false));
+    }
+
+    #[test]
+    fn end_session_shutdown_helper_only_exits_when_ending_true() {
+        assert!(should_exit_on_end_session(WM_ENDSESSION, 1));
+        assert!(!should_exit_on_end_session(WM_ENDSESSION, 0));
+        assert!(!should_exit_on_end_session(WM_QUERYENDSESSION, 1));
     }
 }
